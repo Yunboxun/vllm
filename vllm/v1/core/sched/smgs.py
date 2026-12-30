@@ -111,6 +111,7 @@ class SMGSController:
     probes_done: int = 0
     windows_done: int = 0
     last_reason: str = "initial"
+    decision_log: list[tuple[int, int, str, int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.max_k <= 0:
@@ -173,6 +174,9 @@ class SMGSController:
             else:
                 self.current_k = initial_k
                 self.last_reason = "initial"
+            self.decision_log.append(
+                (self.windows_done, self.current_k, self.last_reason, self.probes_done)
+            )
 
     def cost(self, k: int) -> float:
         if self.cost_table is not None:
@@ -191,6 +195,7 @@ class SMGSController:
     def reset(self) -> None:
         """Reset controller state (used by tests and elastic reconfiguration)."""
         self.current_k = 0
+        self.decision_log.clear()
         self.__post_init__()
 
     @property
@@ -284,6 +289,9 @@ class SMGSController:
             self.current_k = self.probe_k or self._allowed_arms[-1]
             self._probe_in_progress = True
             self.last_reason = "periodic_probe"
+            self.decision_log.append(
+                (self.windows_done, self.current_k, self.last_reason, self.probes_done)
+            )
             return
 
         best = max(
@@ -303,6 +311,9 @@ class SMGSController:
         else:
             self.current_k = current
             self.last_reason = "exploit_keep"
+        self.decision_log.append(
+            (self.windows_done, self.current_k, self.last_reason, self.probes_done)
+        )
 
     def reset_window(self, current_k: int | None = None) -> None:
         """Optionally force the next window's arm (used by tests/elastic reset)."""

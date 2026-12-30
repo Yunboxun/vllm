@@ -3644,9 +3644,20 @@ class Scheduler(SchedulerInterface):
             )
         if self.smgs is not None:
             offset = PREFILL_HOLD_ROW_SIZE if self.prefill_hold is not None else 0
+            prev_windows = self.smgs.windows_done
             self.smgs.observe_dp_rows(
                 [row[offset:] for row in scheduler_states]
             )
+            if self.smgs.windows_done > prev_windows:
+                logger.info(
+                    "SMGS K=%d (%s) windows=%d probes=%d "
+                    "pos_weight=%s",
+                    self.smgs.current_k,
+                    self.smgs.last_reason,
+                    self.smgs.windows_done,
+                    self.smgs.probes_done,
+                    [round(w, 2) for w in self.smgs.tracker.weight],
+                )
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus

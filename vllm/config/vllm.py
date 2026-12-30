@@ -1293,19 +1293,18 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if speculative_config is None or not speculative_config.uses_smgs():
             return
+        # Draft model configs inherit the speculative config but are not the
+        # target runtime; only the generate target runs the DP controller.
+        if self.model_config is None or self.model_config.runner_type != "generate":
+            return
         parallel_config = self.parallel_config
         if parallel_config.data_parallel_size <= 1:
             raise ValueError(
                 "SMGS currently requires data_parallel_size > 1: its controller "
                 "observe/decide loop runs on the DP state-sync path."
             )
-        if self.model_config is None or not self.model_config.is_moe:
+        if not self.model_config.is_moe:
             raise ValueError("SMGS currently requires a MoE target model.")
-        if self.model_config.runner_type != "generate":
-            raise ValueError(
-                f"SMGS requires a generation model, got runner_type="
-                f"{self.model_config.runner_type!r}."
-            )
         kv_transfer_config = self.kv_transfer_config
         if (
             kv_transfer_config is not None
