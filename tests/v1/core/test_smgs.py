@@ -1,0 +1,207 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from types import SimpleNamespace
+
+import pytest
+
+from vllm.config.smgs import SMGSConfig
+from vllm.v1.core.sched.smgs import SMGSController
+
+COSTS = {
+    1: 6.46,
+    2: 7.605,
+    3: 8.015,
+    4: 8.979,
+    5: 9.477,
+    6: 9.995,
+    7: 10.304,
+}
+HIGH_P = [0.959, 0.883, 0.798, 0.725, 0.631, 0.515, 0.434]
+LOW_P = [0.688, 0.445, 0.298, 0.198, 0.137, 0.082, 0.059]
+
+
+def _controller(**overrides):
+    cfg = dict(
+        max_k=7,
+        arms=[3, 5, 7],
+        window_steps=2,
+        probe_period=2,
+        probe_k=7,
+        initial_probe=False,
+        decay=0.5,
+        prior=0.5,
+        hysteresis=0.0,
+        min_dwell_windows=0,
+        cost_table=COSTS,
+        cost_slope=0.1,
+        max_latency_ratio=None,
+        latency_ref_k=None,
+        initial_k=3,
+    )
+    cfg.update(overrides)
+    return SMGSController(**cfg)
+
+
+def _feed_window(ctrl, p, k, n=100, ranks=2):
+    """Feed one full window of fixed-K observations split across ranks."""
+    for _ in range(ctrl.window_steps):
+        rows = []
+        for _r in range(ranks):
+            drafted = [0] * ctrl.max_k
+            accepted = [0] * ctrl.max_k
+            for i in range(k):
+                drafted[i] = n
+                accepted[i] = round(n * p[i])
+            rows.append([float(x) for x in drafted + accepted + [ranks]])
+        ctrl.observe_dp_rows(rows)
+
+
+def test_local_rows_aggregate_and_reset():
+    ctrl = _controller()
+    # Two requests in one local scheduler step: drafted 3/2, accepted 2/0.
+    ctrl.record_request_result(3, 2, running=5)
+    ctrl.record_request_result(2, 0, running=7)
+    row = ctrl.local_row()
+    assert ctrl.row_size == len(row) == 2 * 7 + 1
+    assert row[:7] == [2, 2, 1, 0, 0, 0, 0]
+    assert row[7:14] == [1, 1, 0, 0, 0, 0, 0]
+    assert row[-1] == 7.0
+    # local_row consumes the accumulated step.
+    assert ctrl.local_row() == [0.0] * 15
+
+
+def test_fixed_length_ewma_and_expected_length():
+    ctrl = _controller(window_steps=1, decay=0.5)
+    rows = [
+        # rank 0: 100 drafts, accepted prefix lengths 95/80/60
+        [100, 100, 100] + [0] * 4 + [95, 80, 60] + [0] * 4 + [1],
+        # rank 1: same distribution; total counts should be 190/160/120 /200
+        [100, 100, 100] + [0] * 4 + [95, 80, 60] + [0] * 4 + [1],
+    ]
+    ctrl.observe_dp_rows(rows)
+    for i, value in enumerate([0.95, 0.80, 0.60]):
+        assert ctrl.tracker.p[i] == pytest.approx(value, abs=1e-3)
+        assert ctrl.tracker.weight[i] == pytest.approx(1.0)
+    # Positions 3..6 were never drafted and must stay unobserved.
+    assert all(w == 0.0 for w in ctrl.tracker.weight[3:])
+    assert ctrl.expected_length(HIGH_P, 3) == pytest.approx(1 + sum(HIGH_P[:3]))
+
+
+def test_explicit_probe_refreshes_deep_positions():
+    cfg = SimpleNamespace(
+        arms=[3, 5, 7],
+        initial_k=3,
+        window_steps=1,
+        probe_period=2,
+        probe_k=7,
+        initial_probe=True,
+        decay=0.5,
+        prior=0.5,
+        hysteresis=0.0,
+        min_dwell_windows=0,
+        cost_table=COSTS,
+        cost_slope=0.1,
+        max_latency_ratio=None,
+        latency_ref_k=None,
+    )
+    ctrl = SMGSController.from_config(cfg, max_k=7)
+    assert ctrl.current_k == 7 and ctrl.last_reason == "initial_probe"
+    _feed_window(ctrl, HIGH_P, 7)
+    assert ctrl.tracker.observed_prefix() == 7
+    assert ctrl.probes_done == 1
+    # High-acceptance evidence keeps the deep arm.
+    assert ctrl.current_k == 7
+
+
+def test_low_acceptance_drives_depth_down_after_refresh():
+    ctrl = _controller(initial_probe=True, probe_k=7, decay=0.5)
+    assert ctrl.current_k == 7
+    _feed_window(ctrl, LOW_P, 7)
+    assert ctrl.windows_done == 1
+    # After observing low acceptance at all positions, exploitation picks K=3.
+    assert ctrl.current_k == 3
+    assert ctrl.last_reason == "exploit_switch"
+
+
+def test_untested_arms_are_not_updated_without_probe():
+    ctrl = _controller(probe_period=0, initial_probe=False)
+    assert ctrl.current_k == 3
+    for _ in range(3):
+        _feed_window(ctrl, HIGH_P, 3)
+    assert ctrl.tracker.observed_prefix() == 3
+    # Extrapolation is only a decision aid; it must not fabricate observations.
+    assert all(w == 0.0 for w in ctrl.tracker.weight[3:])
+    assert ctrl.windows_done == 3
+
+
+def test_hysteresis_and_min_dwell_suppress_switch():
+    ctrl = _controller(
+        window_steps=1,
+        decay=0.5,
+        hysteresis=0.5,
+        min_dwell_windows=5,
+        initial_probe=False,
+    )
+    _feed_window(ctrl, HIGH_P, 3)
+    # Tabulated evidence now favors a deeper arm, but dwell/hysteresis blocks it.
+    assert ctrl.current_k == 3
+    assert ctrl.last_reason == "exploit_keep"
+
+
+def test_tail_budget_filters_arms_and_probe_default():
+    ctrl = _controller(
+        max_latency_ratio=1.2,
+        latency_ref_k=3,
+        probe_k=None,
+        arms=[3, 5, 7],
+    )
+    # T5/T3=1.182 <=1.2, T6/T3=1.247 >1.2, T7/T3=1.286 >1.2
+    assert ctrl._allowed_arms == [3, 5]
+    assert ctrl.probe_k == 5
+    with pytest.raises(ValueError):
+        _controller(
+            max_latency_ratio=1.1,
+            latency_ref_k=3,
+            probe_k=7,
+            arms=[3, 5, 7],
+        )
+
+
+def test_dp_rows_produce_identical_decision_on_all_ranks():
+    # Rows from different ranks have different counts; every rank applies the
+    # same all-gathered rows, so decisions must be identical.
+    a = _controller(initial_probe=True, probe_k=7, decay=0.5, window_steps=1)
+    b = _controller(initial_probe=True, probe_k=7, decay=0.5, window_steps=1)
+    rows = [
+        [100] * 7 + [round(100 * p) for p in HIGH_P] + [4],
+        [20, 20, 20, 0, 0, 0, 0] + [16, 10, 4, 0, 0, 0, 0] + [2],
+    ]
+    a.observe_dp_rows(rows)
+    b.observe_dp_rows(rows)
+    assert a.current_k == b.current_k
+    assert a.tracker.p == b.tracker.p
+    assert a.last_reason == b.last_reason
+
+
+def test_arm_validation():
+    with pytest.raises(ValueError):
+        _controller(arms=[0, 1])
+    with pytest.raises(ValueError):
+        _controller(arms=[3, 9])
+    with pytest.raises(ValueError):
+        _controller(cost_table={3: 8.0, 5: 9.0})  # missing arm 7
+    with pytest.raises(ValueError):
+        _controller(latency_ref_k=4)
+
+
+def test_smgs_config_validation():
+    cfg = SMGSConfig(arms=[3, 5, 7], cost_table={3: 8.0, 5: 9.5, 7: 10.3})
+    assert cfg.enabled
+    with pytest.raises(ValueError):
+        SMGSConfig(arms=[3, 3])
+    with pytest.raises(ValueError):
+        SMGSConfig(arms=[3, 0])
+    with pytest.raises(ValueError):
+        SMGSConfig(cost_table={3: 0.0})
+    with pytest.raises(ValueError):
+        SMGSConfig(probe_k=0)

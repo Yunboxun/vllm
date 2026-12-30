@@ -856,6 +856,13 @@ class VllmConfig:
             or num_new_sampled_tokens <= 0
         ):
             return {decode_query_len: max_num_seqs}
+        if speculative_config.uses_smgs():
+            # Any arm can run at any request count. Target query length is
+            # 1 + K for SMGS, so map each arm to its corresponding width.
+            return {
+                k + num_new_sampled_tokens: max_num_seqs
+                for k in speculative_config.smgs_arms()
+            }
         dense_schedule = build_dynamic_sd_schedule_lookup(
             speculative_config.num_speculative_tokens_per_batch_size,
             vllm_max_batch_size=max_num_seqs,
@@ -1282,11 +1289,39 @@ class VllmConfig:
         ):
             draft.all2all_backend = self.parallel_config.all2all_backend
 
+    def _validate_smgs_runtime(self) -> None:
+        speculative_config = self.speculative_config
+        if speculative_config is None or not speculative_config.uses_smgs():
+            return
+        parallel_config = self.parallel_config
+        if parallel_config.data_parallel_size <= 1:
+            raise ValueError(
+                "SMGS currently requires data_parallel_size > 1: its controller "
+                "observe/decide loop runs on the DP state-sync path."
+            )
+        if self.model_config is None or not self.model_config.is_moe:
+            raise ValueError("SMGS currently requires a MoE target model.")
+        if self.model_config.runner_type != "generate":
+            raise ValueError(
+                f"SMGS requires a generation model, got runner_type="
+                f"{self.model_config.runner_type!r}."
+            )
+        kv_transfer_config = self.kv_transfer_config
+        if (
+            kv_transfer_config is not None
+            and getattr(kv_transfer_config, "kv_connector", None) is not None
+        ):
+            raise ValueError(
+                "SMGS currently does not support external KV connectors: cache "
+                "keys/layouts are not namespaced by speculative depth K yet. "
+                "Disable --kv-transfer-config when evaluating SMGS."
+            )
+
     def _maybe_disable_dynamic_sd_for_data_parallel(self) -> None:
         speculative_config = self.speculative_config
         if (
             speculative_config is None
-            or not speculative_config.uses_dynamic_speculative_decoding()
+            or speculative_config.num_speculative_tokens_per_batch_size is None
             or self.parallel_config.data_parallel_size <= 1
             # Non-MoE DP ranks run as independent engines with no DP
             # collectives, so each rank can pick its own K.
@@ -2208,6 +2243,7 @@ class VllmConfig:
             cc.custom_ops.append("+rotary_embedding")
 
         self._maybe_disable_dynamic_sd_for_data_parallel()
+        self._validate_smgs_runtime()
 
         if (
             self.attention_config.sparse_mla_prefill_workspace_factor is None

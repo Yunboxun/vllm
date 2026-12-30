@@ -21,6 +21,7 @@ from vllm.config.kernel import (
 from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.smgs import SMGSConfig
 from vllm.config.utils import (
     CompileFactors,
     config,
@@ -593,6 +594,11 @@ class SpeculativeConfig:
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
     inclusive batch-size range.
     """
+    smgs: SMGSConfig | None = None
+    """Synchronized Marginal-Gain Speculation configuration. When enabled, the
+    runtime chooses one speculative depth K for the whole DP group from
+    aggregate acceptance counters and a cost model. Incompatible with
+    ``num_speculative_tokens_per_batch_size`` and adaptive verification."""
 
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None
@@ -800,6 +806,7 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "smgs",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -1554,6 +1561,9 @@ class SpeculativeConfig:
                 "draft_sample_method='probabilistic'."
             )
 
+        if self.smgs is not None and not isinstance(self.smgs, SMGSConfig):
+            self.smgs = SMGSConfig(**self.smgs)
+
         # Note: "method" is a new parameter that helps to extend the
         # configuration of non-model-based proposers, and the "model" parameter
         # will be used to set the draft model, eagle head, or additional weight
@@ -1604,6 +1614,7 @@ class SpeculativeConfig:
         ):
             self.model = config_cls.default_model(self)
         config_cls.configure(self)
+        self._validate_smgs_config()
         # The draft checkpoint may have determined the speculator.
         config_cls = get_speculator_config_class(self)
 
@@ -2249,8 +2260,70 @@ class SpeculativeConfig:
     def use_dspark(self) -> bool:
         return self.method == "dspark"
 
+    def uses_smgs(self) -> bool:
+        return self.smgs is not None and self.smgs.enabled
+
+    def smgs_arms(self) -> list[int]:
+        """Candidate speculative depths for SMGS (empty when disabled)."""
+        if not self.uses_smgs():
+            return []
+        assert self.smgs is not None and self.num_speculative_tokens is not None
+        arms = self.smgs.arms
+        if arms is None:
+            arms = list(range(1, self.num_speculative_tokens + 1))
+        return sorted(set(arms))
+
+    def _validate_smgs_config(self) -> None:
+        if self.smgs is None:
+            return
+        if not self.smgs.enabled:
+            return
+        if self.num_speculative_tokens_per_batch_size is not None:
+            raise ValueError(
+                "smgs cannot be combined with "
+                "num_speculative_tokens_per_batch_size; choose one dynamic "
+                "depth policy."
+            )
+        if self.enable_adaptive_verification:
+            raise ValueError(
+                "smgs currently cannot be combined with "
+                "enable_adaptive_verification."
+            )
+        if self.num_speculative_tokens is None:
+            raise ValueError("smgs requires num_speculative_tokens (max K).")
+        arms = self.smgs_arms()
+        if not arms:
+            raise ValueError("smgs.arms must not be empty")
+        if arms[-1] > self.num_speculative_tokens:
+            raise ValueError(
+                f"smgs arms {arms} exceed num_speculative_tokens="
+                f"{self.num_speculative_tokens}"
+            )
+        if self.smgs.initial_k is not None and self.smgs.initial_k not in arms:
+            raise ValueError(
+                f"smgs.initial_k={self.smgs.initial_k} must be one of {arms}"
+            )
+        if self.smgs.probe_k is not None and self.smgs.probe_k not in arms:
+            raise ValueError(
+                f"smgs.probe_k={self.smgs.probe_k} must be one of {arms}"
+            )
+        if self.smgs.cost_table is not None:
+            missing = [k for k in arms if k not in self.smgs.cost_table]
+            if missing:
+                raise ValueError(f"smgs.cost_table is missing arms {missing}")
+        if (
+            self.smgs.latency_ref_k is not None
+            and self.smgs.latency_ref_k not in arms
+        ):
+            raise ValueError(
+                f"smgs.latency_ref_k={self.smgs.latency_ref_k} must be one of {arms}"
+            )
+
     def uses_dynamic_speculative_decoding(self) -> bool:
-        return self.num_speculative_tokens_per_batch_size is not None
+        return (
+            self.num_speculative_tokens_per_batch_size is not None
+            or self.uses_smgs()
+        )
 
     def num_mtp_modules(self) -> int:
         """Number of MTP modules the drafter selects among by draft step."""

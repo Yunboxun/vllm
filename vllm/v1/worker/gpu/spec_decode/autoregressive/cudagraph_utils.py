@@ -61,20 +61,31 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
             assert speculative_config is not None
-            dense_schedule = build_dynamic_sd_schedule_lookup(
-                speculative_config.num_speculative_tokens_per_batch_size,
-                vllm_max_batch_size=self.max_num_reqs,
-                vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
-            )
-            # K follows the unpadded scheduled request count, so one graph
-            # size can need several widths.
-            reachable = {
-                (desc, k)
-                for table in self._decode_descs.values()
-                for desc, k in zip(table, dense_schedule)
-                if k > 1
-            }
-            widths = sorted(set(dense_schedule), reverse=True)
+            if speculative_config.uses_smgs():
+                # SMGS selects any configured arm at any request count.
+                widths_set = {k for k in speculative_config.smgs_arms() if k > 1}
+                reachable = {
+                    (desc, k)
+                    for descs in self._decode_descs.values()
+                    for desc in descs
+                    for k in widths_set
+                }
+                widths = sorted(widths_set, reverse=True)
+            else:
+                dense_schedule = build_dynamic_sd_schedule_lookup(
+                    speculative_config.num_speculative_tokens_per_batch_size,
+                    vllm_max_batch_size=self.max_num_reqs,
+                    vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
+                )
+                # K follows the unpadded scheduled request count, so one graph
+                # size can need several widths.
+                reachable = {
+                    (desc, k)
+                    for table in self._decode_descs.values()
+                    for desc, k in zip(table, dense_schedule)
+                    if k > 1
+                }
+                widths = sorted(set(dense_schedule), reverse=True)
             self._capture_descs = {
                 mode: [
                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)

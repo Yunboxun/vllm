@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU-side policy for Synchronized Marginal-Gain Speculation (SMGS).
+
+The policy is intentionally free of torch/vLLM imports so it can be unit tested
+on a CPU-only machine. The scheduler feeds per-step drafted/accepted counts;
+DP ranks all-gather their rows through ``ParallelConfig.sync_dp_state``. Every
+rank then calls :meth:`SMGSController.observe_dp_rows` with the identical
+all-gathered rows and therefore makes the identical decision.
+
+Counter semantics: for fixed full-length drafts ``drafted[i]`` counts requests
+whose draft reached position i and ``accepted[i]`` counts requests whose prefix
+survived through i; their ratio is the unconditional survival probability p_i.
+Under variable-length drafts the ratio is conditional on reaching i; the
+runtime currently changes K only at window boundaries so all windows use one
+fixed K and the unconditional interpretation holds within each window.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class _AcceptanceTracker:
+    max_k: int
+    decay: float
+    p: list[float]
+    weight: list[float]
+    last_seen_step: list[int]
+
+    @classmethod
+    def create(cls, max_k: int, decay: float, prior: float) -> _AcceptanceTracker:
+        return cls(
+            max_k=max_k,
+            decay=decay,
+            p=[prior] * max_k,
+            weight=[0.0] * max_k,
+            last_seen_step=[-1] * max_k,
+        )
+
+    def observed_prefix(self) -> int:
+        n = 0
+        for w in self.weight:
+            if w > 1e-12:
+                n += 1
+            else:
+                break
+        return n
+
+    def update(self, drafted: Sequence[int], accepted: Sequence[int], window: int) -> None:
+        for i in range(self.max_k):
+            d = drafted[i]
+            if d <= 0:
+                continue
+            obs = max(0.0, min(1.0, accepted[i] / d))
+            if self.weight[i] <= 1e-12:
+                self.p[i] = obs
+            else:
+                self.p[i] = self.decay * self.p[i] + (1.0 - self.decay) * obs
+            self.weight[i] = self.decay * self.weight[i] + 1.0
+            self.last_seen_step[i] = window
+            if i > 0 and self.p[i] > self.p[i - 1]:
+                # Prefix acceptance implies non-increasing survival.
+                self.p[i] = self.p[i - 1]
+
+    def predict_survival(self, extrapolate: bool = True) -> list[float]:
+        p = list(self.p)
+        if not extrapolate:
+            return p
+        obs = self.observed_prefix()
+        if obs == 0:
+            return p
+        if obs >= 2 and p[obs - 2] > 1e-9:
+            ratio = max(0.5, min(0.98, p[obs - 1] / p[obs - 2]))
+        else:
+            ratio = 0.8
+        for i in range(obs, self.max_k):
+            p[i] = p[i - 1] * ratio
+        return p
+
+    @staticmethod
+    def expected_length(p: Sequence[float], k: int) -> float:
+        # 1 bonus token + expected accepted draft tokens per step.
+        return 1.0 + sum(p[:k])
+
+
+@dataclass
+class SMGSController:
+    """Deterministic cross-DP controller for speculative depth K."""
+
+    max_k: int
+    arms: list[int]
+    initial_k: int | None = None
+    window_steps: int = 32
+    probe_period: int = 4
+    probe_k: int | None = None
+    initial_probe: bool = True
+    decay: float = 0.94
+    prior: float = 0.5
+    hysteresis: float = 0.03
+    min_dwell_windows: int = 1
+    cost_table: dict[int, float] | None = None
+    cost_slope: float = 0.1
+    max_latency_ratio: float | None = None
+    latency_ref_k: int | None = None
+    tracker: _AcceptanceTracker = field(init=False)
+    current_k: int = 0
+    probes_done: int = 0
+    windows_done: int = 0
+    last_reason: str = "initial"
+
+    def __post_init__(self) -> None:
+        if self.max_k <= 0:
+            raise ValueError("max_k must be positive")
+        self.arms = sorted(set(self.arms))
+        if not self.arms:
+            raise ValueError("arms must not be empty")
+        if self.arms[0] <= 0 or self.arms[-1] > self.max_k:
+            raise ValueError(
+                f"arms must lie in [1, max_k={self.max_k}], got {self.arms}"
+            )
+        if self.probe_k is not None and self.probe_k > self.max_k:
+            raise ValueError("probe_k exceeds max_k")
+        if self.cost_table is not None:
+            missing = [k for k in self.arms if k not in self.cost_table]
+            if missing:
+                raise ValueError(f"cost_table is missing arms {missing}")
+        if self.latency_ref_k is not None and self.latency_ref_k not in self.arms:
+            raise ValueError(
+                f"latency_ref_k={self.latency_ref_k} must be one of arms {self.arms}"
+            )
+        self.tracker = _AcceptanceTracker.create(
+            self.max_k, self.decay, self.prior
+        )
+        self._allowed_arms = self._compute_allowed_arms()
+        if not self._allowed_arms:
+            raise ValueError("no arm satisfies the latency budget")
+        default_probe = self._allowed_arms[-1]
+        self.probe_k = (
+            self.probe_k if self.probe_k is not None else default_probe
+        )
+        if self.probe_k not in self._allowed_arms:
+            raise ValueError(
+                f"probe_k={self.probe_k} is not in allowed arms {self._allowed_arms}"
+            )
+        self._local_drafted = [0] * self.max_k
+        self._local_accepted = [0] * self.max_k
+        self._local_max_running = 0
+        self._win_drafted = [0] * self.max_k
+        self._win_accepted = [0] * self.max_k
+        self._win_max_running = 0
+        self._win_observed_steps = 0
+        self._probe_in_progress = False
+        self._non_probe_windows = 0
+        if self.current_k == 0:
+            initial_k = self.initial_k
+            if initial_k is None:
+                initial_k = 3 if 3 in self._allowed_arms else self._allowed_arms[
+                    len(self._allowed_arms) // 2
+                ]
+            if initial_k not in self._allowed_arms:
+                raise ValueError(
+                    f"initial_k={initial_k} is not in allowed arms "
+                    f"{self._allowed_arms}"
+                )
+            if self.initial_probe:
+                self.current_k = self.probe_k or self._allowed_arms[-1]
+                self._probe_in_progress = True
+                self.last_reason = "initial_probe"
+            else:
+                self.current_k = initial_k
+                self.last_reason = "initial"
+
+    def cost(self, k: int) -> float:
+        if self.cost_table is not None:
+            return self.cost_table[k]
+        return 1.0 + self.cost_slope * k
+
+    def _compute_allowed_arms(self) -> list[int]:
+        if self.max_latency_ratio is None:
+            return list(self.arms)
+        ref_k = self.latency_ref_k if self.latency_ref_k is not None else self.arms[0]
+        if ref_k not in self.arms:
+            raise ValueError(f"latency_ref_k={ref_k} must be one of arms {self.arms}")
+        budget = self.max_latency_ratio * self.cost(ref_k)
+        return [k for k in self.arms if self.cost(k) <= budget + 1e-9]
+
+    def reset(self) -> None:
+        """Reset controller state (used by tests and elastic reconfiguration)."""
+        self.current_k = 0
+        self.__post_init__()
+
+    @property
+    def row_size(self) -> int:
+        return 2 * self.max_k + 1
+
+    def expected_length(self, p: Sequence[float], k: int) -> float:
+        return self.tracker.expected_length(p, k)
+
+    def predicted_speed(self, k: int, extrapolate: bool = True) -> float:
+        p = self.tracker.predict_survival(extrapolate=extrapolate)
+        return self.tracker.expected_length(p, k) / self.cost(k)
+
+    # ------------------------------------------------------------------
+    # Local observation accumulation (scheduler side)
+    # ------------------------------------------------------------------
+    def record_request_result(
+        self, num_drafted: int, num_accepted: int, running: int
+    ) -> None:
+        """Accumulate one scheduler step's per-request draft outcome."""
+        drafted = min(max(0, num_drafted), self.max_k)
+        accepted = min(max(0, num_accepted), self.max_k)
+        for i in range(drafted):
+            self._local_drafted[i] += 1
+        for i in range(accepted):
+            self._local_accepted[i] += 1
+        if running > self._local_max_running:
+            self._local_max_running = running
+
+    def local_row(self) -> list[float]:
+        """Return and reset this rank's per-step row for DP state all-gather."""
+        row = (
+            [float(x) for x in self._local_drafted]
+            + [float(x) for x in self._local_accepted]
+            + [float(self._local_max_running)]
+        )
+        self._local_drafted = [0] * self.max_k
+        self._local_accepted = [0] * self.max_k
+        self._local_max_running = 0
+        return row
+
+    # ------------------------------------------------------------------
+    # Deterministic update over all-gathered DP rows (every rank runs this)
+    # ------------------------------------------------------------------
+    def observe_dp_rows(self, rows: Sequence[Sequence[float]]) -> None:
+        if not rows:
+            return
+        drafted = [0] * self.max_k
+        accepted = [0] * self.max_k
+        max_running = 0
+        for row in rows:
+            if len(row) != self.row_size:
+                raise ValueError(
+                    f"expected SMGS row of length {self.row_size}, got {len(row)}"
+                )
+            for i in range(self.max_k):
+                drafted[i] += int(round(row[i]))
+                accepted[i] += int(round(row[self.max_k + i]))
+            max_running = max(max_running, int(round(row[-1])))
+        if not any(drafted):
+            return
+        for i in range(self.max_k):
+            self._win_drafted[i] += drafted[i]
+            self._win_accepted[i] += accepted[i]
+        self._win_max_running = max(self._win_max_running, max_running)
+        self._win_observed_steps += 1
+        if self._win_observed_steps < self.window_steps:
+            return
+        self._finish_window()
+
+    def _finish_window(self) -> None:
+        self.tracker.update(
+            self._win_drafted, self._win_accepted, self.windows_done
+        )
+        self.windows_done += 1
+        self._win_drafted = [0] * self.max_k
+        self._win_accepted = [0] * self.max_k
+        self._win_max_running = 0
+        self._win_observed_steps = 0
+        if self._probe_in_progress:
+            self._probe_in_progress = False
+            self._non_probe_windows = 0
+            self.probes_done += 1
+        else:
+            self._non_probe_windows += 1
+
+        if (
+            self.probe_period > 0
+            and self._non_probe_windows >= self.probe_period
+        ):
+            self.current_k = self.probe_k or self._allowed_arms[-1]
+            self._probe_in_progress = True
+            self.last_reason = "periodic_probe"
+            return
+
+        best = max(
+            self._allowed_arms,
+            key=lambda k: self.predicted_speed(k),
+        )
+        current = self.current_k if self.current_k in self._allowed_arms else best
+        cur_score = self.predicted_speed(current)
+        best_score = self.predicted_speed(best)
+        if (
+            best != current
+            and self.windows_done > self.min_dwell_windows
+            and best_score > cur_score * (1.0 + self.hysteresis)
+        ):
+            self.current_k = best
+            self.last_reason = "exploit_switch"
+        else:
+            self.current_k = current
+            self.last_reason = "exploit_keep"
+
+    def reset_window(self, current_k: int | None = None) -> None:
+        """Optionally force the next window's arm (used by tests/elastic reset)."""
+        if current_k is not None:
+            if current_k not in self._allowed_arms:
+                raise ValueError(
+                    f"K={current_k} not in allowed arms {self._allowed_arms}"
+                )
+            self.current_k = current_k
+            self.last_reason = "forced"
+        self._win_drafted = [0] * self.max_k
+        self._win_accepted = [0] * self.max_k
+        self._win_max_running = 0
+        self._win_observed_steps = 0
+        self._probe_in_progress = False
+
+    @classmethod
+    def from_config(cls, cfg: Any, max_k: int) -> SMGSController:
+        """Build from ``SMGSConfig`` or any object with the same attributes."""
+        arms = sorted(set(cfg.arms if cfg.arms is not None else range(1, max_k + 1)))
+        if cfg.initial_k is not None:
+            initial_k = cfg.initial_k
+        elif 3 in arms:
+            initial_k = 3
+        else:
+            initial_k = arms[len(arms) // 2]
+        if initial_k not in arms:
+            raise ValueError(f"initial_k={initial_k} must be one of arms {arms}")
+        ctrl = cls(
+            max_k=max_k,
+            arms=arms,
+            initial_k=initial_k,
+            window_steps=cfg.window_steps,
+            probe_period=cfg.probe_period,
+            probe_k=cfg.probe_k,
+            initial_probe=cfg.initial_probe,
+            decay=cfg.decay,
+            prior=cfg.prior,
+            hysteresis=cfg.hysteresis,
+            min_dwell_windows=cfg.min_dwell_windows,
+            cost_table={int(k): float(v) for k, v in cfg.cost_table.items()}
+            if cfg.cost_table is not None
+            else None,
+            cost_slope=cfg.cost_slope,
+            max_latency_ratio=cfg.max_latency_ratio,
+            latency_ref_k=cfg.latency_ref_k,
+        )
+        return ctrl

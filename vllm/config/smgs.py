@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Configuration for Synchronized Marginal-Gain Speculation (SMGS)."""
+
+from typing import Literal
+
+from pydantic import Field
+
+from vllm.config.utils import config
+
+
+@config
+class SMGSConfig:
+    """Cross-DP, acceptance- and cost-aware speculative depth control.
+
+    SMGS turns the speculative depth K from a startup constant into a runtime
+    control variable. All DP ranks exchange aggregate acceptance counters
+    through the existing DP state sync and run the same deterministic policy,
+    so every rank always uses the same K. See
+    ``vllm/v1/core/sched/smgs.py`` for the policy implementation.
+    """
+
+    enabled: bool = True
+    """Set to false to keep the SMGS block in the config but disable it."""
+
+    arms: list[int] | None = None
+    """Candidate depths K to consider. ``None`` means ``1..num_speculative_tokens``."""
+
+    initial_k: int | None = None
+    """Initial depth. Defaults to 3 when available, otherwise the middle arm."""
+
+    window_steps: int = Field(default=32, ge=1)
+    """Decode steps accumulated before the controller re-evaluates K."""
+
+    probe_period: int = Field(default=4, ge=0)
+    """After this many non-probe windows, force a synchronized probe window at
+    ``probe_k`` to refresh acceptance estimates of deeper positions.
+    Zero disables periodic probing."""
+
+    probe_k: int | None = None
+    """Depth used for probe windows. Defaults to the largest arm allowed by the
+    latency budget."""
+
+    initial_probe: bool = True
+    """If true, start with one probe window at ``probe_k``."""
+
+    decay: float = Field(default=0.94, gt=0.0, le=1.0)
+    """EWMA retention factor for per-position survival estimates per window."""
+
+    prior: float = Field(default=0.5, gt=0.0, lt=1.0)
+    """Prior survival probability used before a position is observed."""
+
+    hysteresis: float = Field(default=0.03, ge=0.0)
+    """Relative score improvement required before changing the exploitation arm."""
+
+    min_dwell_windows: int = Field(default=1, ge=0)
+    """Minimum number of completed windows at an arm before switching."""
+
+    cost_table: dict[int, float] | None = None
+    """Measured T(K) in milliseconds for each arm. If unset, the controller uses
+    the dimensionless relative cost ``1 + cost_slope * K``. Cost tables can be
+    calibrated offline per model/hardware, or extended online in the future."""
+
+    cost_slope: float = Field(default=0.1, gt=0.0)
+    """Per-depth relative cost slope used when ``cost_table`` is unset."""
+
+    max_latency_ratio: float | None = Field(default=None, gt=1.0)
+    """Optional tail-budget proxy: only arms with ``T(K) <= ratio * T(K_ref)``
+    are eligible. ``None`` disables the constraint."""
+
+    latency_ref_k: int | None = None
+    """Reference depth for ``max_latency_ratio``. Defaults to the smallest arm."""
+
+    consensus: Literal["aggregate"] = "aggregate"
+    """Consensus mode. SMGS all-gathers per-rank acceptance counts and each rank
+    runs the same deterministic policy over the aggregated counts. This yields
+    one identical K for the whole DP group without per-rank recommendation
+    disagreement; no other consensus mode is currently implemented."""
+
+    def __post_init__(self) -> None:
+        if self.arms is not None:
+            if not self.arms:
+                raise ValueError("smgs.arms must not be empty")
+            if any(k <= 0 for k in self.arms):
+                raise ValueError(f"smgs.arms must be positive, got {self.arms}")
+            if len(set(self.arms)) != len(self.arms):
+                raise ValueError(f"smgs.arms contains duplicates: {self.arms}")
+        if self.initial_k is not None and self.initial_k <= 0:
+            raise ValueError("smgs.initial_k must be positive")
+        if self.probe_k is not None and self.probe_k <= 0:
+            raise ValueError("smgs.probe_k must be positive")
+        if self.cost_table is not None:
+            for k, value in self.cost_table.items():
+                if k <= 0 or value <= 0:
+                    raise ValueError(
+                        "smgs.cost_table keys and values must be positive, got "
+                        f"{(k, value)}"
+                    )
+        if self.latency_ref_k is not None and self.latency_ref_k <= 0:
+            raise ValueError("smgs.latency_ref_k must be positive")

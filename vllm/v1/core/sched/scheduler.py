@@ -48,7 +48,11 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.dp_prefill_hold import (
+    ROW_SIZE as PREFILL_HOLD_ROW_SIZE,
+)
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
+from vllm.v1.core.sched.smgs import SMGSController
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -385,6 +389,12 @@ class Scheduler(SchedulerInterface):
                 speculative_config.num_speculative_tokens_per_batch_size,
                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                 vllm_num_speculative_tokens=self.num_spec_tokens,
+            )
+        self.smgs: SMGSController | None = None
+        if speculative_config is not None and speculative_config.uses_smgs():
+            assert speculative_config.smgs is not None
+            self.smgs = SMGSController.from_config(
+                speculative_config.smgs, self.num_spec_tokens
             )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
@@ -1522,7 +1532,11 @@ class Scheduler(SchedulerInterface):
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        (
+                            self.num_spec_tokens > 0
+                            and self.dynamic_sd_lookup is None
+                            and self.smgs is None
+                        )
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -1998,7 +2012,9 @@ class Scheduler(SchedulerInterface):
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
-        if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
+        if self.smgs is not None:
+            num_spec_tokens_to_schedule = self.smgs.current_k
+        elif self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
@@ -2850,6 +2866,10 @@ class Scheduler(SchedulerInterface):
                     num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
                 num_sampled = self.num_sampled_tokens_per_step
                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                if self.smgs is not None:
+                    self.smgs.record_request_result(
+                        num_draft_tokens, num_accepted, len(self.running)
+                    )
                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec
@@ -3607,13 +3627,26 @@ class Scheduler(SchedulerInterface):
         return max(threshold, max_num_batched_tokens // num_eligible_reqs)
 
     def collect_dp_state(self) -> Sequence[float] | None:
-        return None if self.prefill_hold is None else self.prefill_hold.local_row()
+        rows: list[float] = []
+        if self.prefill_hold is not None:
+            rows.extend(self.prefill_hold.local_row())
+        if self.smgs is not None:
+            rows.extend(self.smgs.local_row())
+        return rows or None
 
     def update_dp_state(
         self, scheduler_states: list[list[float]], all_idle: bool
     ) -> None:
         if self.prefill_hold is not None:
-            self.prefill_hold.on_dp_sync(scheduler_states, idle=all_idle)
+            self.prefill_hold.on_dp_sync(
+                [row[:PREFILL_HOLD_ROW_SIZE] for row in scheduler_states],
+                idle=all_idle,
+            )
+        if self.smgs is not None:
+            offset = PREFILL_HOLD_ROW_SIZE if self.prefill_hold is not None else 0
+            self.smgs.observe_dp_rows(
+                [row[offset:] for row in scheduler_states]
+            )
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus

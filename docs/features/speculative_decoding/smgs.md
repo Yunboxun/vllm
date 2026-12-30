@@ -1,0 +1,71 @@
+# Synchronized Marginal-Gain Speculation (SMGS)
+
+SMGS is an experimental, cross-DP runtime policy that chooses the speculative
+depth `K` from observed per-position acceptance and a calibrated step-latency
+table. It is implemented for the GPU Model Runner v2 path and currently requires
+a MoE target with `data_parallel_size > 1`; external KV connectors are rejected
+until their cache keys/layouts are namespaced by depth (see below).
+
+## Usage
+
+Pass an `smgs` block inside `--speculative-config`. `num_speculative_tokens`
+is the maximum depth; `arms` lists the candidate depths.
+
+```bash
+vllm serve <checkpoint> \
+  --data-parallel-size 8 \
+  --speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 7,
+    "index_share_for_mtp_iteration": true,
+    "smgs": {
+      "arms": [3, 5, 7],
+      "window_steps": 32,
+      "probe_period": 4,
+      "initial_probe": true,
+      "cost_table": {"3": 8.0, "5": 9.5, "7": 10.3}
+    }
+  }'
+```
+
+`cost_table` is the measured per-step latency in milliseconds for each arm on
+the target model/hardware; omit it to use the dimensionless relative cost
+`1 + cost_slope * K` (useful only when absolute times are unavailable). The
+controller also supports a tail-budget proxy with `max_latency_ratio` and
+`latency_ref_k`, which removes arms whose table cost exceeds
+`ratio * cost(ref_k)` (including the probe arm).
+
+## How it works
+
+1. The scheduler reports each rank's per-position drafted/accepted counts for
+   the latest step as a compact float row.
+2. `ParallelConfig.sync_dp_state` all-gathers all ranks' rows on every step
+   while SMGS is enabled. Every rank feeds the identical all-gathered rows to
+   its deterministic `SMGSController`, so all ranks switch to the same `K` on
+   the same step without per-rank recommendation disagreement.
+3. Per-position survival probabilities are updated with an EWMA at each
+   `window_steps` decode-step window. The policy maximizes
+   `L(K)/T(K) = (1 + sum p_i) / T(K)` over eligible arms, with hysteresis and
+   a minimum dwell time.
+4. Because a position is only observed when the current arm drafts it, the
+   controller schedules periodic synchronized probe windows (`probe_period`,
+   `probe_k`) to refresh deeper positions. Pure exploitation without probes is
+   intentionally not the default.
+5. Draft CUDA graphs are captured for every arm at startup
+   (`SpeculatorCudaGraphManager`); the scheduler hands the selected `arm` to
+   the speculator each step through the existing
+   `num_spec_tokens_to_schedule` path. Target CUDA graphs are sized for the
+   corresponding `1 + K` query widths.
+
+## Limitations (current prototype)
+
+- Requires MoE + DP > 1 and GPU Model Runner v2; incompatible with
+  `num_speculative_tokens_per_batch_size`, adaptive verification, and external
+  KV connectors (a cache namespace/version scheme for per-K layouts is future
+  work; cross-K Mooncake reuse was observed to fail with buffer-size errors).
+- `cost_table` is calibrated offline; online `T(K, load)` learning and p95/p99
+  tail constraints beyond the `max_latency_ratio` proxy are future work.
+- DP state sync is forced every engine step while SMGS is enabled. The
+  measured overhead of this control loop on real hardware is still to be
+  evaluated; the scheduler/cudagraph integration is unit-tested on CPU policy
+  only so far.
