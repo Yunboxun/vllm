@@ -100,8 +100,40 @@ class SMGSConfig:
     """EWMA learning rate for online per-(load, arm) cost updates."""
 
     max_step_latency_ms: float | None = Field(default=None, gt=0.0)
-    """Optional tail guard: exclude arms whose estimated step latency exceeds
-    this budget, and veto probes into over-budget arms."""
+    """Optional cost-table tail guard: exclude arms whose estimated step
+    latency exceeds this budget, and veto probes into over-budget arms."""
+
+    max_tail_latency_ms: float | None = Field(default=None, gt=0.0)
+    """Optional online tail guard: when the EWMA of window p99 decode-step
+    completion latency exceeds this budget, cap K to a shallower arm and veto
+    probes until the tail recovers (no GPU synchronization)."""
+
+    tail_latency_ewma_decay: float = Field(default=0.5, gt=0.0, le=1.0)
+    """EWMA retention for window p99 decode-step latency."""
+
+    tail_guard_hysteresis: float = Field(default=0.9, gt=0.0, le=1.0)
+    """Release the tail guard once tail p99 <= budget * hysteresis."""
+
+    tail_guard_cap_k: int | None = Field(default=None, gt=0)
+    """Arm to cap K at while the tail guard is active. Default: next shallower
+    allowed arm."""
+
+    fairness_max_low_accept_frac: float | None = Field(default=None, ge=0.0, le=1.0)
+    """Optional fairness guard: when the fraction of decode requests with
+    acceptance below ``fairness_min_acceptance_rate`` exceeds this threshold,
+    cap K and veto probes so low-acceptance requests are not forced deeper."""
+
+    fairness_min_acceptance_rate: float = Field(default=0.05, ge=0.0, le=1.0)
+    """Per-request accepted/drafted ratio below which a request counts as
+    low-acceptance for the fairness guard."""
+
+    fairness_guard_hysteresis: float = Field(default=0.9, gt=0.0, le=1.0)
+    """Release the fairness guard once the low-acceptance fraction falls to
+    threshold * hysteresis."""
+
+    fairness_cap_k: int | None = Field(default=None, gt=0)
+    """Arm to cap K at while the fairness guard is active. Default: next
+    shallower allowed arm."""
 
     max_latency_ratio: float | None = Field(default=None, gt=1.0)
     """Optional tail-budget proxy: only arms with ``T(K) <= ratio * T(K_ref)``
@@ -137,6 +169,30 @@ class SMGSConfig:
                     )
         if self.latency_ref_k is not None and self.latency_ref_k <= 0:
             raise ValueError("smgs.latency_ref_k must be positive")
+        if self.max_tail_latency_ms is not None and self.max_tail_latency_ms <= 0:
+            raise ValueError("smgs.max_tail_latency_ms must be positive")
+        if not (0.0 < self.tail_latency_ewma_decay <= 1.0):
+            raise ValueError("smgs.tail_latency_ewma_decay must be in (0, 1]")
+        if not (0.0 < self.tail_guard_hysteresis <= 1.0):
+            raise ValueError("smgs.tail_guard_hysteresis must be in (0, 1]")
+        if self.tail_guard_cap_k is not None and self.tail_guard_cap_k <= 0:
+            raise ValueError("smgs.tail_guard_cap_k must be positive")
+        if self.fairness_max_low_accept_frac is not None and not (
+            0.0 <= self.fairness_max_low_accept_frac <= 1.0
+        ):
+            raise ValueError(
+                "smgs.fairness_max_low_accept_frac must be in [0, 1]"
+            )
+        if not (0.0 <= self.fairness_min_acceptance_rate <= 1.0):
+            raise ValueError(
+                "smgs.fairness_min_acceptance_rate must be in [0, 1]"
+            )
+        if not (0.0 < self.fairness_guard_hysteresis <= 1.0):
+            raise ValueError(
+                "smgs.fairness_guard_hysteresis must be in (0, 1]"
+            )
+        if self.fairness_cap_k is not None and self.fairness_cap_k <= 0:
+            raise ValueError("smgs.fairness_cap_k must be positive")
         if (self.load_buckets is None) != (self.load_cost_tables is None):
             raise ValueError(
                 "smgs.load_buckets and smgs.load_cost_tables must be set together"

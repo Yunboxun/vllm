@@ -93,6 +93,21 @@ too noisy in early experiments.
   work; cross-K Mooncake reuse was observed to fail with buffer-size errors).
 - `cost_table` is calibrated offline; online `T(K, load)` learning and p95/p99
   tail constraints beyond the `max_latency_ratio` proxy are future work.
+- Online tail and fairness guards are opt-in. `max_tail_latency_ms` tracks the
+  EWMA of window p99 decode-step completion latency (measured without GPU sync)
+  and caps K to `tail_guard_cap_k` (default: next shallower arm) while the
+  budget is exceeded, with `tail_guard_hysteresis` for release and probe veto
+  while active. `fairness_max_low_accept_frac` tracks the fraction of decode
+  requests whose accepted/drafted ratio is below
+  `fairness_min_acceptance_rate`; when too many requests are low-acceptance it
+  caps K to `fairness_cap_k` (default: next shallower arm) and vetoes probes.
+  Both guards reset from their EWMA/window statistics and remain disabled when
+  the corresponding field is unset. In live mixed high+sonnet experiments the
+  guards activate and cap K to 5 on every rank deterministically, but because
+  many mixed requests are low-acceptance the fairness guard stays active most
+  windows and costs ~4-6% throughput vs unguarded `gain_direct`; client p99 did
+  not improve under the noisy async step_ms proxy. They are therefore opt-in
+  safety/ablation controls, not a free performance win.
 - DP state sync is forced every engine step while SMGS is enabled. The control
   path has been validated end-to-end on a single 8x H20-3e node with Qwen4 MTP
   (DP=8): all ranks selected the same arm at every logged window and completed

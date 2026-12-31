@@ -140,6 +140,14 @@ class SMGSController:
     online_cost: bool = False
     online_cost_lr: float = 0.2
     max_step_latency_ms: float | None = None
+    max_tail_latency_ms: float | None = None
+    tail_latency_ewma_decay: float = 0.5
+    tail_guard_hysteresis: float = 0.9
+    tail_guard_cap_k: int | None = None
+    fairness_max_low_accept_frac: float | None = None
+    fairness_min_acceptance_rate: float = 0.05
+    fairness_guard_hysteresis: float = 0.9
+    fairness_cap_k: int | None = None
     max_latency_ratio: float | None = None
     latency_ref_k: int | None = None
     tracker: _AcceptanceTracker = field(init=False)
@@ -149,6 +157,9 @@ class SMGSController:
     last_reason: str = "initial"
     current_load: int = 1
     last_step_ms: float = 0.0
+    tail_p99_ms: float = 0.0
+    low_accept_frac: float = 0.0
+    guard_reason: str | None = None
     decision_log: list[tuple[int, int, str, int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -194,6 +205,24 @@ class SMGSController:
             )
         if self.max_step_latency_ms is not None and self.max_step_latency_ms <= 0:
             raise ValueError("max_step_latency_ms must be positive")
+        if self.max_tail_latency_ms is not None and self.max_tail_latency_ms <= 0:
+            raise ValueError("max_tail_latency_ms must be positive")
+        if not (0.0 < self.tail_latency_ewma_decay <= 1.0):
+            raise ValueError("tail_latency_ewma_decay must be in (0, 1]")
+        if not (0.0 < self.tail_guard_hysteresis <= 1.0):
+            raise ValueError("tail_guard_hysteresis must be in (0, 1]")
+        if self.tail_guard_cap_k is not None and self.tail_guard_cap_k not in self.arms:
+            raise ValueError("tail_guard_cap_k must be one of arms")
+        if self.fairness_max_low_accept_frac is not None and not (
+            0.0 <= self.fairness_max_low_accept_frac <= 1.0
+        ):
+            raise ValueError("fairness_max_low_accept_frac must be in [0, 1]")
+        if not (0.0 <= self.fairness_min_acceptance_rate <= 1.0):
+            raise ValueError("fairness_min_acceptance_rate must be in [0, 1]")
+        if not (0.0 < self.fairness_guard_hysteresis <= 1.0):
+            raise ValueError("fairness_guard_hysteresis must be in (0, 1]")
+        if self.fairness_cap_k is not None and self.fairness_cap_k not in self.arms:
+            raise ValueError("fairness_cap_k must be one of arms")
         self._cost_table_online = (
             dict(self.cost_table) if self.cost_table is not None else None
         )
@@ -220,12 +249,18 @@ class SMGSController:
         self._local_accepted = [0] * self.max_k
         self._local_max_running = 0
         self._local_step_ms = 0.0
+        self._local_req_count = 0
+        self._local_low_accept_count = 0
         self._win_drafted = [0] * self.max_k
         self._win_accepted = [0] * self.max_k
         self._win_max_running = 0
         self._win_step_ms_sum = 0.0
         self._win_step_ms_count = 0
+        self._win_step_ms_samples: list[float] = []
+        self._win_req_count = 0
+        self._win_low_accept_count = 0
         self._win_observed_steps = 0
+        self._guard_active = False
         self._probe_in_progress = False
         self._non_probe_windows = 0
         if self.current_k == 0:
@@ -305,7 +340,7 @@ class SMGSController:
 
     @property
     def row_size(self) -> int:
-        return 2 * self.max_k + 2
+        return 2 * self.max_k + 4
 
     def expected_length(self, p: Sequence[float], k: int) -> float:
         return self.tracker.expected_length(p, k)
@@ -332,6 +367,10 @@ class SMGSController:
             self._local_accepted[i] += 1
         if running > self._local_max_running:
             self._local_max_running = running
+        if drafted > 0:
+            self._local_req_count += 1
+            if accepted / drafted < self.fairness_min_acceptance_rate:
+                self._local_low_accept_count += 1
 
     def record_step_timing(self, step_ms: float) -> None:
         """Record this rank's observed decode-step wall time (no GPU sync)."""
@@ -343,12 +382,19 @@ class SMGSController:
         row = (
             [float(x) for x in self._local_drafted]
             + [float(x) for x in self._local_accepted]
-            + [float(self._local_max_running), float(self._local_step_ms)]
+            + [
+                float(self._local_max_running),
+                float(self._local_step_ms),
+                float(self._local_req_count),
+                float(self._local_low_accept_count),
+            ]
         )
         self._local_drafted = [0] * self.max_k
         self._local_accepted = [0] * self.max_k
         self._local_max_running = 0
         self._local_step_ms = 0.0
+        self._local_req_count = 0
+        self._local_low_accept_count = 0
         return row
 
     # ------------------------------------------------------------------
@@ -361,6 +407,8 @@ class SMGSController:
         accepted = [0] * self.max_k
         max_running = 0
         step_ms = 0.0
+        req_count = 0
+        low_accept_count = 0
         for row in rows:
             if len(row) != self.row_size:
                 raise ValueError(
@@ -369,17 +417,22 @@ class SMGSController:
             for i in range(self.max_k):
                 drafted[i] += int(round(row[i]))
                 accepted[i] += int(round(row[self.max_k + i]))
-            max_running = max(max_running, int(round(row[-2])))
-            step_ms = max(step_ms, float(row[-1]))
+            max_running = max(max_running, int(round(row[-4])))
+            step_ms = max(step_ms, float(row[-3]))
+            req_count += int(round(row[-2]))
+            low_accept_count += int(round(row[-1]))
         if not any(drafted):
             return
         for i in range(self.max_k):
             self._win_drafted[i] += drafted[i]
             self._win_accepted[i] += accepted[i]
         self._win_max_running = max(self._win_max_running, max_running)
+        self._win_req_count += req_count
+        self._win_low_accept_count += low_accept_count
         if step_ms > 0.0:
             self._win_step_ms_sum += step_ms
             self._win_step_ms_count += 1
+            self._win_step_ms_samples.append(step_ms)
         self._win_observed_steps += 1
         if self._win_observed_steps < self.window_steps:
             return
@@ -396,10 +449,23 @@ class SMGSController:
         return eligible or [self._allowed_arms[0]]
 
     def _observe_window_latency(self) -> None:
+        if self._win_req_count > 0:
+            self.low_accept_frac = self._win_low_accept_count / self._win_req_count
         if self._win_step_ms_count <= 0:
             return
         avg_ms = self._win_step_ms_sum / self._win_step_ms_count
         self.last_step_ms = avg_ms
+        if self._win_step_ms_samples:
+            samples = sorted(self._win_step_ms_samples)
+            idx = min(len(samples) - 1, int(round(0.99 * (len(samples) - 1))))
+            window_p99 = samples[idx]
+            if self.tail_p99_ms <= 0.0:
+                self.tail_p99_ms = window_p99
+            else:
+                decay = self.tail_latency_ewma_decay
+                self.tail_p99_ms = (
+                    decay * self.tail_p99_ms + (1.0 - decay) * window_p99
+                )
         if not self.online_cost:
             return
         lr = self.online_cost_lr
@@ -418,6 +484,63 @@ class SMGSController:
             table = self._cost_table_online
             table[self.current_k] = lr * avg_ms + (1.0 - lr) * table[self.current_k]
 
+    def _next_shallower(self, arm: int) -> int:
+        shallower = [a for a in self._allowed_arms if a < arm]
+        return shallower[-1] if shallower else self._allowed_arms[0]
+
+    def _update_guards(self) -> None:
+        tail_breach = (
+            self.max_tail_latency_ms is not None
+            and self.tail_p99_ms > self.max_tail_latency_ms
+        )
+        fair_breach = (
+            self.fairness_max_low_accept_frac is not None
+            and self.low_accept_frac > self.fairness_max_low_accept_frac
+        )
+        if tail_breach or fair_breach:
+            self._guard_active = True
+            self.guard_reason = (
+                "tail_guard"
+                if tail_breach
+                else "fairness_guard"
+            )
+            return
+        if not self._guard_active:
+            self.guard_reason = None
+            return
+        tail_ok = self.max_tail_latency_ms is None or (
+            self.tail_p99_ms <= self.max_tail_latency_ms * self.tail_guard_hysteresis
+        )
+        fair_ok = self.fairness_max_low_accept_frac is None or (
+            self.low_accept_frac
+            <= self.fairness_max_low_accept_frac * self.fairness_guard_hysteresis
+        )
+        if tail_ok and fair_ok:
+            self._guard_active = False
+            self.guard_reason = None
+
+    def _apply_guard(self) -> None:
+        current = self.current_k if self.current_k in self._allowed_arms else self._allowed_arms[0]
+        target = current
+        if self.max_tail_latency_ms is not None and (
+            self.tail_p99_ms > self.max_tail_latency_ms
+            or self.guard_reason == "tail_guard"
+        ):
+            cap = self.tail_guard_cap_k
+            target = min(target, cap if cap is not None else self._next_shallower(current))
+        if self.fairness_max_low_accept_frac is not None and (
+            self.low_accept_frac > self.fairness_max_low_accept_frac
+            or self.guard_reason == "fairness_guard"
+        ):
+            cap = self.fairness_cap_k
+            target = min(target, cap if cap is not None else self._next_shallower(current))
+        target = min(target, current)
+        if target not in self._allowed_arms:
+            target = self._allowed_arms[0]
+        self.current_k = target
+        self._probe_in_progress = False
+        self.last_reason = self.guard_reason or "guard"
+
     def _finish_window(self) -> None:
         if self._win_max_running > 0:
             self.current_load = self._win_max_running
@@ -435,6 +558,9 @@ class SMGSController:
         self._win_max_running = 0
         self._win_step_ms_sum = 0.0
         self._win_step_ms_count = 0
+        self._win_step_ms_samples = []
+        self._win_req_count = 0
+        self._win_low_accept_count = 0
         self._win_observed_steps = 0
         if self._probe_in_progress:
             self._probe_in_progress = False
@@ -442,6 +568,14 @@ class SMGSController:
             self.probes_done += 1
         else:
             self._non_probe_windows += 1
+
+        self._update_guards()
+        if self._guard_active:
+            self._apply_guard()
+            self.decision_log.append(
+                (self.windows_done, self.current_k, self.last_reason, self.probes_done)
+            )
+            return
 
         if (
             self.probe_period > 0
@@ -522,6 +656,9 @@ class SMGSController:
         self._win_max_running = 0
         self._win_step_ms_sum = 0.0
         self._win_step_ms_count = 0
+        self._win_step_ms_samples = []
+        self._win_req_count = 0
+        self._win_low_accept_count = 0
         self._win_observed_steps = 0
         self._probe_in_progress = False
 
@@ -567,6 +704,22 @@ class SMGSController:
             online_cost=getattr(cfg, "online_cost", False),
             online_cost_lr=getattr(cfg, "online_cost_lr", 0.2),
             max_step_latency_ms=getattr(cfg, "max_step_latency_ms", None),
+            max_tail_latency_ms=getattr(cfg, "max_tail_latency_ms", None),
+            tail_latency_ewma_decay=getattr(
+                cfg, "tail_latency_ewma_decay", 0.5
+            ),
+            tail_guard_hysteresis=getattr(cfg, "tail_guard_hysteresis", 0.9),
+            tail_guard_cap_k=getattr(cfg, "tail_guard_cap_k", None),
+            fairness_max_low_accept_frac=getattr(
+                cfg, "fairness_max_low_accept_frac", None
+            ),
+            fairness_min_acceptance_rate=getattr(
+                cfg, "fairness_min_acceptance_rate", 0.05
+            ),
+            fairness_guard_hysteresis=getattr(
+                cfg, "fairness_guard_hysteresis", 0.9
+            ),
+            fairness_cap_k=getattr(cfg, "fairness_cap_k", None),
             max_latency_ratio=cfg.max_latency_ratio,
             latency_ref_k=cfg.latency_ref_k,
         )

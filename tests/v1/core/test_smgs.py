@@ -52,7 +52,9 @@ def _feed_window(ctrl, p, k, n=100, ranks=2, step_ms=0.0):
             for i in range(k):
                 drafted[i] = n
                 accepted[i] = round(n * p[i])
-            rows.append([float(x) for x in drafted + accepted + [ranks, step_ms]])
+            rows.append(
+                [float(x) for x in drafted + accepted + [ranks, step_ms, 0, 0]]
+            )
         ctrl.observe_dp_rows(rows)
 
 
@@ -62,21 +64,23 @@ def test_local_rows_aggregate_and_reset():
     ctrl.record_request_result(3, 2, running=5)
     ctrl.record_request_result(2, 0, running=7)
     row = ctrl.local_row()
-    assert ctrl.row_size == len(row) == 2 * 7 + 2
+    assert ctrl.row_size == len(row) == 2 * 7 + 4
     assert row[:7] == [2, 2, 1, 0, 0, 0, 0]
     assert row[7:14] == [1, 1, 0, 0, 0, 0, 0]
-    assert row[-2] == 7.0 and row[-1] == 0.0
+    assert row[-4] == 7.0 and row[-3] == 0.0
+    # One of the two requests was below fairness_min_acceptance_rate.
+    assert row[-2] == 2.0 and row[-1] == 1.0
     # local_row consumes the accumulated step.
-    assert ctrl.local_row() == [0.0] * 16
+    assert ctrl.local_row() == [0.0] * 18
 
 
 def test_fixed_length_ewma_and_expected_length():
     ctrl = _controller(window_steps=1, decay=0.5)
     rows = [
         # rank 0: 100 drafts, accepted prefix lengths 95/80/60
-        [100, 100, 100] + [0] * 4 + [95, 80, 60] + [0] * 4 + [1, 0.0],
+        [100, 100, 100] + [0] * 4 + [95, 80, 60] + [0] * 4 + [1, 0.0, 0, 0],
         # rank 1: same distribution; total counts should be 190/160/120 /200
-        [100, 100, 100] + [0] * 4 + [95, 80, 60] + [0] * 4 + [1, 0.0],
+        [100, 100, 100] + [0] * 4 + [95, 80, 60] + [0] * 4 + [1, 0.0, 0, 0],
     ]
     ctrl.observe_dp_rows(rows)
     for i, value in enumerate([0.95, 0.80, 0.60]):
@@ -173,8 +177,8 @@ def test_dp_rows_produce_identical_decision_on_all_ranks():
     a = _controller(initial_probe=True, probe_k=7, decay=0.5, window_steps=1)
     b = _controller(initial_probe=True, probe_k=7, decay=0.5, window_steps=1)
     rows = [
-        [100] * 7 + [round(100 * p) for p in HIGH_P] + [4, 10.0],
-        [20, 20, 20, 0, 0, 0, 0] + [16, 10, 4, 0, 0, 0, 0] + [2, 12.0],
+        [100] * 7 + [round(100 * p) for p in HIGH_P] + [4, 10.0, 0, 0],
+        [20, 20, 20, 0, 0, 0, 0] + [16, 10, 4, 0, 0, 0, 0] + [2, 12.0, 0, 0],
     ]
     a.observe_dp_rows(rows)
     b.observe_dp_rows(rows)
@@ -320,7 +324,7 @@ def _feed_window_at_load(ctrl, p, k, load, step_ms=0.0):
             drafted[i] = 100
             accepted[i] = round(100 * p[i])
         ctrl.observe_dp_rows(
-            [[float(x) for x in drafted + accepted + [load, step_ms]]]
+            [[float(x) for x in drafted + accepted + [load, step_ms, 0, 0]]]
         )
 
 
@@ -407,8 +411,8 @@ def test_step_timing_uses_max_across_ranks_and_local_reset():
     drafted = [100] * 7
     accepted = [round(100 * p) for p in HIGH_P]
     rows = [
-        [float(x) for x in drafted + accepted + [1, 8.0]],
-        [float(x) for x in drafted + accepted + [2, 11.5]],
+        [float(x) for x in drafted + accepted + [1, 8.0, 0, 0]],
+        [float(x) for x in drafted + accepted + [2, 11.5, 0, 0]],
     ]
     before = ctrl.cost(7, load=2)
     ctrl.observe_dp_rows(rows)
@@ -460,3 +464,88 @@ def test_gain_direct_window64_regime_recovery():
         _feed_window_at_load(ctrl, HIGH_P, ctrl.current_k, load=1)
     assert ctrl.current_k == 7
     assert ctrl.probes_done == 1  # only the initial probe; no extra probe windows
+
+
+def _make_row(ctrl, p, k, *, load=1, step_ms=0.0, req_count=0, low_accept=0):
+    drafted = [0] * ctrl.max_k
+    accepted = [0] * ctrl.max_k
+    for i in range(k):
+        drafted[i] = 100
+        accepted[i] = round(100 * p[i])
+    return [
+        float(x)
+        for x in drafted
+        + accepted
+        + [load, step_ms, req_count, low_accept]
+    ]
+
+
+def test_tail_guard_caps_depth_and_recovers_with_hysteresis():
+    ctrl = _controller(
+        arms=[3, 5, 7],
+        initial_k=7,
+        initial_probe=False,
+        window_steps=1,
+        probe_period=0,
+        max_tail_latency_ms=15.0,
+        tail_latency_ewma_decay=0.5,
+        tail_guard_hysteresis=0.8,
+        tail_guard_cap_k=5,
+    )
+    _feed_window(ctrl, HIGH_P, 7, step_ms=20.0)
+    assert ctrl.tail_p99_ms == pytest.approx(20.0, abs=1e-6)
+    assert ctrl.current_k == 5
+    assert ctrl.last_reason == "tail_guard"
+    assert ctrl._guard_active
+    # EWMA 12.5 is below budget but above release threshold 12.0: stay capped.
+    _feed_window(ctrl, HIGH_P, 5, step_ms=5.0)
+    assert ctrl.tail_p99_ms == pytest.approx(12.5, abs=1e-6)
+    assert ctrl.current_k == 5
+    assert ctrl.last_reason == "tail_guard"
+    # EWMA 8.75 <= 12.0 releases the guard; high acceptance can return to K7.
+    _feed_window(ctrl, HIGH_P, 5, step_ms=5.0)
+    assert ctrl.tail_p99_ms == pytest.approx(8.75, abs=1e-6)
+    assert not ctrl._guard_active
+    assert ctrl.guard_reason is None
+    assert ctrl.current_k == 7
+
+
+def test_fairness_guard_caps_depth_when_many_requests_low_acceptance():
+    ctrl = _controller(
+        arms=[3, 5, 7],
+        initial_k=7,
+        initial_probe=False,
+        window_steps=1,
+        probe_period=0,
+        fairness_max_low_accept_frac=0.5,
+        fairness_min_acceptance_rate=0.1,
+        fairness_guard_hysteresis=0.8,
+        fairness_cap_k=5,
+    )
+    ctrl.observe_dp_rows([_make_row(ctrl, HIGH_P, 7, req_count=10, low_accept=8)])
+    assert ctrl.low_accept_frac == pytest.approx(0.8)
+    assert ctrl.current_k == 5
+    assert ctrl.last_reason == "fairness_guard"
+    assert ctrl._guard_active
+    ctrl.observe_dp_rows([_make_row(ctrl, HIGH_P, 5, req_count=10, low_accept=1)])
+    assert ctrl.low_accept_frac == pytest.approx(0.1)
+    assert not ctrl._guard_active
+    assert ctrl.guard_reason is None
+
+
+def test_tail_guard_vetoes_probes_while_active():
+    ctrl = _controller(
+        arms=[3, 5, 7],
+        initial_k=3,
+        initial_probe=False,
+        window_steps=1,
+        probe_period=1,
+        probe_mode="periodic",
+        max_tail_latency_ms=10.0,
+        tail_guard_cap_k=3,
+    )
+    _feed_window(ctrl, HIGH_P, 3, step_ms=25.0)
+    assert ctrl.last_reason == "tail_guard"
+    assert ctrl.current_k == 3
+    assert ctrl.probes_done == 0
+    assert ctrl._guard_active
