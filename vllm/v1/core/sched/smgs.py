@@ -447,7 +447,7 @@ class SMGSController:
             self.probe_period > 0
             and self._non_probe_windows >= self.probe_period
         ):
-            should_probe = True
+            should_probe = self.probe_mode != "gain_direct"
             if self.probe_mode == "gain":
                 eligible = self._eligible_arms()
                 current = (
@@ -486,6 +486,12 @@ class SMGSController:
             # Deeper arms are unobserved under the current regime; let the
             # gain-gated probe verify them instead of switching on extrapolation.
             best = current
+        elif self.probe_mode == "gain_direct" and best > current:
+            best_score = self.predicted_speed(best)
+            if best_score < self.predicted_speed(current) * (
+                1.0 + self.probe_min_gain
+            ):
+                best = current
         cur_score = self.predicted_speed(current)
         best_score = self.predicted_speed(best)
         if (

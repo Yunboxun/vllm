@@ -41,11 +41,13 @@ class SMGSConfig:
     """Depth used for probe windows. Defaults to the largest arm allowed by the
     latency budget."""
 
-    probe_mode: Literal["periodic", "gain"] = "periodic"
+    probe_mode: Literal["periodic", "gain", "gain_direct"] = "periodic"
     """Exploration trigger. ``periodic`` probes every ``probe_period`` windows.
     ``gain`` only spends a probe window when extrapolating the observed
     acceptance prefix predicts a deeper arm with at least ``probe_min_gain``
-    relative gain, avoiding probes in persistently low-acceptance regimes."""
+    relative gain, avoiding probes in persistently low-acceptance regimes.
+    ``gain_direct`` skips probe windows and promotes a deeper arm directly when
+    the extrapolated gain exceeds ``probe_min_gain`` and hysteresis."""
 
     probe_min_gain: float = Field(default=0.02, ge=0.0)
     """Minimum predicted relative speed gain required for a gain-mode probe."""

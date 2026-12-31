@@ -75,8 +75,10 @@ too noisy in early experiments.
    when the recently observed shallow prefix extrapolates to a deeper arm with
    at least `probe_min_gain` predicted speed gain. Stale deep positions from an
    older regime are ignored, and in gain mode deeper arms require a probe to
-   promote. A detected change window can use `change_decay` to forget a stale
-   regime faster.
+   promote. `probe_mode="gain_direct"` instead promotes directly when the
+   extrapolated gain exceeds `probe_min_gain` and hysteresis, avoiding probe
+   windows in rapidly alternating workloads. A detected change window can use
+   `change_decay` to forget a stale regime faster.
 5. Draft CUDA graphs are captured for every arm at startup
    (`SpeculatorCudaGraphManager`); the scheduler hands the selected `arm` to
    the speculator each step through the existing
@@ -110,6 +112,15 @@ too noisy in early experiments.
   probe_period=16 did not beat probe_period=4 (recovery was slower); window/decay
   tuning plus exact p99/fairness constraints and online cost-table calibration
   remain future work.
+- Continuous mixed high+sonnet (3 seeds, c1 n32 / c16 n48): `probe_mode="gain_direct"`
+  (no probe windows; direct promotion when extrapolated shallow-prefix gain
+  exceeds threshold) gives 421.4/364.8 per-user/aggregate at c1 and
+  238.3/2705.2 at c16, beating static K3/K5/K7 at both concurrency levels in
+  throughput with 0 errors and 0 rank-consensus mismatches. ITL p99 remains
+  slightly worse than static K5 (c1 3.99 vs 3.57ms; c16 7.94 vs 7.87ms), so
+  tail/fairness guards remain future work. On sequential high/sonnet/high,
+  gain_direct reaches 562.7/303.4/565.5 tok/s vs gain mode 575.6/310.7/574.3;
+  both modes are configurable.
 
 ## Validation snapshot
 

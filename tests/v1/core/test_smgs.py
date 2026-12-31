@@ -398,7 +398,12 @@ def test_max_step_latency_guard_filters_and_vetoes_expensive_arm():
 
 
 def test_step_timing_uses_max_across_ranks_and_local_reset():
-    ctrl = _controller(window_steps=1, initial_probe=True, probe_period=0)
+    ctrl = _controller(
+        window_steps=1,
+        initial_probe=True,
+        probe_period=0,
+        online_cost=True,
+    )
     drafted = [100] * 7
     accepted = [round(100 * p) for p in HIGH_P]
     rows = [
@@ -409,3 +414,49 @@ def test_step_timing_uses_max_across_ranks_and_local_reset():
     ctrl.observe_dp_rows(rows)
     assert ctrl.last_step_ms == pytest.approx(11.5, abs=1e-6)
     assert ctrl.cost(7, load=2) == pytest.approx(0.8 * before + 0.2 * 11.5, abs=1e-3)
+
+
+def test_gain_direct_promotes_on_high_prefix_without_probe_window():
+    ctrl = _controller(
+        probe_mode="gain_direct",
+        probe_period=0,
+        probe_min_gain=0.02,
+        initial_probe=False,
+        window_steps=1,
+    )
+    _feed_window(ctrl, HIGH_P, 3)
+    assert ctrl.current_k == 7
+    assert ctrl.last_reason == "exploit_switch"
+    assert ctrl.probes_done == 0
+
+
+def test_gain_direct_does_not_promote_on_low_prefix():
+    ctrl = _controller(
+        probe_mode="gain_direct",
+        probe_period=0,
+        initial_probe=False,
+        window_steps=1,
+    )
+    _feed_window(ctrl, LOW_P, 3)
+    assert ctrl.current_k == 3
+    assert ctrl.probes_done == 0
+
+
+def test_gain_direct_window64_regime_recovery():
+    ctrl = _controller(
+        probe_mode="gain_direct",
+        probe_period=4,
+        initial_probe=True,
+        window_steps=64,
+        decay=0.5,
+    )
+    for _ in range(4):
+        _feed_window_at_load(ctrl, HIGH_P, 7, load=1)
+    assert ctrl.current_k == 7
+    for _ in range(4):
+        _feed_window_at_load(ctrl, LOW_P, 7, load=1)
+    assert ctrl.current_k == 3
+    for _ in range(4):
+        _feed_window_at_load(ctrl, HIGH_P, ctrl.current_k, load=1)
+    assert ctrl.current_k == 7
+    assert ctrl.probes_done == 1  # only the initial probe; no extra probe windows
