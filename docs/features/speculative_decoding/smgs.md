@@ -69,12 +69,15 @@ controller also supports a tail-budget proxy with `max_latency_ratio` and
   path has been validated end-to-end on a single 8x H20-3e node with Qwen4 MTP
   (DP=8): all ranks selected the same arm at every logged window and completed
   high-yield -> low-acceptance -> high-yield workloads with zero request errors.
-  Idle DP ranks' dummy draft proposals use the same selected K as active ranks
-  (propagated through `EngineCoreProc.execute_dummy_batch`), which is required
-  for draft DP/EP collectives to agree.
-- The demo configuration used an aggressive `window_steps=16`,
-  `probe_period=4` to make switching observable in short runs; this spends a
-  noticeable fraction of windows at the probe arm and lowers low-acceptance
-  throughput vs. a tuned static-K deployment. Default/tuned probe periods and
-  transition overhead should be selected per deployment. Exact p99 tail
-  constraints and online cost-table calibration remain future work.
+  Idle DP ranks' dummy batches use the same selected K as active ranks for both
+  draft proposal count and target query length (propagated through
+  `EngineCoreProc.execute_dummy_batch`), which is required for draft DP/EP
+  collectives to agree and to avoid active ranks waiting on maxK-shaped dummy
+  forwards.
+- Measured on Qwen4/H20 DP8 with wd=16/probe=4: adaptive high-yield/sonnet/high
+  per-user throughput 579.8/295.3/577.4 tok/s (0 errors), vs frozen-K3
+  464.0/315.2/457.7 and single-K historical K7 570.1/286.6/--; every logged
+  window had identical K across all 8 DP ranks. On short high<->sonnet regimes
+  probe_period=16 did not beat probe_period=4 (recovery was slower); tuning
+  window/decay and transition lag plus exact p99/fairness constraints and
+  online cost-table calibration remain future work.

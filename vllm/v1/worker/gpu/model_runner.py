@@ -998,10 +998,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Adjust the dummy token count only when the expanded draft batch
         # would exceed the token budget.
         requested_num_reqs = num_reqs
+        dummy_query_len = self.decode_query_len
+        if num_spec_tokens is not None:
+            dummy_query_len = (
+                dummy_query_len
+                - self.vllm_config.num_spec_tokens_for_verification
+                + num_spec_tokens
+            )
         num_reqs = min(num_tokens, num_reqs or self.max_num_reqs, self.max_num_reqs)
         if uniform_decode:
-            num_reqs = num_tokens // self.decode_query_len
-            assert num_tokens % self.decode_query_len == 0
+            num_reqs = num_tokens // dummy_query_len
+            assert num_tokens % dummy_query_len == 0
         elif self.speculator is not None:
             assert self.speculative_config is not None
             draft_slots = self.speculative_config.max_num_new_slots_for_drafting

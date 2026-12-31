@@ -1767,8 +1767,15 @@ class Worker(WorkerBase):
 
     @time_dummy_batch  # returns the iteration records that have completed
     def execute_dummy_batch(self, num_spec_tokens: int | None = None) -> None:
+        query_len = self.model_runner.decode_query_len
+        if num_spec_tokens is not None:
+            query_len = (
+                query_len
+                - self.vllm_config.num_spec_tokens_for_verification
+                + num_spec_tokens
+            )
         self.model_runner._dummy_run(
-            self.model_runner.decode_query_len,
+            query_len,
             uniform_decode=True,
             randomize_inputs=self.randomize_dummy_inputs,
             num_active_loras=0,
