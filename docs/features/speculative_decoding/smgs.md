@@ -65,7 +65,16 @@ controller also supports a tail-budget proxy with `max_latency_ratio` and
   work; cross-K Mooncake reuse was observed to fail with buffer-size errors).
 - `cost_table` is calibrated offline; online `T(K, load)` learning and p95/p99
   tail constraints beyond the `max_latency_ratio` proxy are future work.
-- DP state sync is forced every engine step while SMGS is enabled. The
-  measured overhead of this control loop on real hardware is still to be
-  evaluated; the scheduler/cudagraph integration is unit-tested on CPU policy
-  only so far.
+- DP state sync is forced every engine step while SMGS is enabled. The control
+  path has been validated end-to-end on a single 8x H20-3e node with Qwen4 MTP
+  (DP=8): all ranks selected the same arm at every logged window and completed
+  high-yield -> low-acceptance -> high-yield workloads with zero request errors.
+  Idle DP ranks' dummy draft proposals use the same selected K as active ranks
+  (propagated through `EngineCoreProc.execute_dummy_batch`), which is required
+  for draft DP/EP collectives to agree.
+- The demo configuration used an aggressive `window_steps=16`,
+  `probe_period=4` to make switching observable in short runs; this spends a
+  noticeable fraction of windows at the probe arm and lowers low-acceptance
+  throughput vs. a tuned static-K deployment. Default/tuned probe periods and
+  transition overhead should be selected per deployment. Exact p99 tail
+  constraints and online cost-table calibration remain future work.

@@ -452,9 +452,18 @@ class MultiprocExecutor(Executor):
             ec_output_aggregator=self.ec_output_aggregator,
         )
 
-    def execute_dummy_batch(self) -> list[SchedulerIterationDetails] | None:
+    def execute_dummy_batch(
+        self, num_spec_tokens: int | None = None
+    ) -> list[SchedulerIterationDetails] | None:
+        if num_spec_tokens is None:
+            return self.collective_rpc(
+                "execute_dummy_batch",
+                unique_reply_rank=self.output_rank,
+                timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
+            )
         return self.collective_rpc(
             "execute_dummy_batch",
+            args=(num_spec_tokens,),
             unique_reply_rank=self.output_rank,
             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
         )

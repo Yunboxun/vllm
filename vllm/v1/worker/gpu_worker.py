@@ -1766,13 +1766,14 @@ class Worker(WorkerBase):
         )
 
     @time_dummy_batch  # returns the iteration records that have completed
-    def execute_dummy_batch(self) -> None:
+    def execute_dummy_batch(self, num_spec_tokens: int | None = None) -> None:
         self.model_runner._dummy_run(
             self.model_runner.decode_query_len,
             uniform_decode=True,
             randomize_inputs=self.randomize_dummy_inputs,
             num_active_loras=0,
             allow_skip_drafts=True,
+            num_spec_tokens=num_spec_tokens,
         )
 
     def probe_forward(self) -> str | None:

@@ -316,9 +316,13 @@ class Executor(ABC):
         )
         return output[0]
 
-    def execute_dummy_batch(self) -> list[SchedulerIterationDetails] | None:
+    def execute_dummy_batch(
+        self, num_spec_tokens: int | None = None
+    ) -> list[SchedulerIterationDetails] | None:
         """Returns the iteration records the output worker has completed."""
-        return self.collective_rpc("execute_dummy_batch")[0]
+        if num_spec_tokens is None:
+            return self.collective_rpc("execute_dummy_batch")[0]
+        return self.collective_rpc("execute_dummy_batch", args=(num_spec_tokens,))[0]
 
     def probe_forward(self) -> None:
         # Unlike execute_dummy_batch, wait for every rank: PP stages other

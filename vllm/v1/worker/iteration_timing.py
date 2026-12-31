@@ -186,12 +186,14 @@ def time_dummy_batch(execute_dummy_batch: Callable) -> Callable:
     """
 
     @wraps(execute_dummy_batch)
-    def wrapper(self) -> list[SchedulerIterationDetails] | None:
+    def wrapper(
+        self, num_spec_tokens: int | None = None
+    ) -> list[SchedulerIterationDetails] | None:
         timer = self.iteration_timer
         if timer is None:
-            return execute_dummy_batch(self)
+            return execute_dummy_batch(self, num_spec_tokens)
         timer.start(IterationDetails(), is_dummy=True)
-        execute_dummy_batch(self)
+        execute_dummy_batch(self, num_spec_tokens)
         timer.finish()
         return timer.take_ready()
 

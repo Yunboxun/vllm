@@ -1983,7 +1983,10 @@ class EngineCoreProc(EngineCore):
             self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
 
     def execute_dummy_batch(self) -> None:
-        records = self.model_executor.execute_dummy_batch()
+        smgs = getattr(self.scheduler, "smgs", None)
+        records = self.model_executor.execute_dummy_batch(
+            smgs.current_k if smgs is not None else None
+        )
         # No request output carries the iteration records a dummy batch returns.
         if records and (stats := self.scheduler.make_stats()) is not None:
             stats.iteration_records = records
