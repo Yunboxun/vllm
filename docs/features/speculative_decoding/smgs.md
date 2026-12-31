@@ -23,6 +23,10 @@ vllm serve <checkpoint> \
       "window_steps": 32,
       "probe_period": 4,
       "initial_probe": true,
+      "probe_mode": "gain",
+      "probe_min_gain": 0.02,
+      "change_detect_threshold": 0.15,
+      "change_decay": 0.25,
       "cost_table": {"3": 8.0, "5": 9.5, "7": 10.3}
     }
   }'
@@ -48,9 +52,13 @@ controller also supports a tail-budget proxy with `max_latency_ratio` and
    `L(K)/T(K) = (1 + sum p_i) / T(K)` over eligible arms, with hysteresis and
    a minimum dwell time.
 4. Because a position is only observed when the current arm drafts it, the
-   controller schedules periodic synchronized probe windows (`probe_period`,
-   `probe_k`) to refresh deeper positions. Pure exploitation without probes is
-   intentionally not the default.
+   controller schedules synchronized probe windows. `probe_mode="periodic"`
+   probes every `probe_period` windows; `probe_mode="gain"` only spends a probe
+   when the recently observed shallow prefix extrapolates to a deeper arm with
+   at least `probe_min_gain` predicted speed gain. Stale deep positions from an
+   older regime are ignored, and in gain mode deeper arms require a probe to
+   promote. A detected change window can use `change_decay` to forget a stale
+   regime faster.
 5. Draft CUDA graphs are captured for every arm at startup
    (`SpeculatorCudaGraphManager`); the scheduler hands the selected `arm` to
    the speculator each step through the existing
@@ -77,7 +85,10 @@ controller also supports a tail-budget proxy with `max_latency_ratio` and
 - Measured on Qwen4/H20 DP8 with wd=16/probe=4: adaptive high-yield/sonnet/high
   per-user throughput 579.8/295.3/577.4 tok/s (0 errors), vs frozen-K3
   464.0/315.2/457.7 and single-K historical K7 570.1/286.6/--; every logged
-  window had identical K across all 8 DP ranks. On short high<->sonnet regimes
-  probe_period=16 did not beat probe_period=4 (recovery was slower); tuning
-  window/decay and transition lag plus exact p99/fairness constraints and
-  online cost-table calibration remain future work.
+  window had identical K across all 8 DP ranks. With gain-gated probing and
+  change detection the same high/sonnet/high sequence reached
+  575.6/310.7/574.3 tok/s (0 errors; sonnet within 2.5% of static K3 318.6,
+  282 windows all 8 ranks agreed). On short high<->sonnet regimes periodic
+  probe_period=16 did not beat probe_period=4 (recovery was slower); window/decay
+  tuning plus exact p99/fairness constraints and online cost-table calibration
+  remain future work.

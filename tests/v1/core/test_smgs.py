@@ -205,3 +205,103 @@ def test_smgs_config_validation():
         SMGSConfig(cost_table={3: 0.0})
     with pytest.raises(ValueError):
         SMGSConfig(probe_k=0)
+
+
+def test_gain_mode_skips_probe_on_low_shallow_acceptance():
+    ctrl = _controller(
+        probe_mode="gain",
+        probe_period=1,
+        probe_min_gain=0.02,
+        initial_probe=False,
+        window_steps=1,
+    )
+    _feed_window(ctrl, LOW_P, 3)
+    assert ctrl.current_k == 3
+    assert ctrl.probes_done == 0
+    assert not ctrl._probe_in_progress
+    # Cooldown resets on a skipped probe so low regimes do not pay probes.
+    assert ctrl._non_probe_windows == 0
+
+
+def test_gain_mode_probes_when_prefix_predicts_deeper_gain():
+    ctrl = _controller(
+        probe_mode="gain",
+        probe_period=1,
+        probe_min_gain=0.02,
+        initial_probe=False,
+        window_steps=1,
+    )
+    _feed_window(ctrl, HIGH_P, 3)
+    assert ctrl.current_k == 7
+    assert ctrl.last_reason == "periodic_probe"
+    assert ctrl._probe_in_progress
+    _feed_window(ctrl, HIGH_P, 7)
+    assert ctrl.probes_done == 1
+    assert ctrl.current_k == 7
+
+
+def test_change_detection_forgets_stale_regime_faster():
+    slow = _controller(
+        arms=[3],
+        probe_k=3,
+        initial_probe=False,
+        window_steps=1,
+        decay=0.94,
+        change_detect_threshold=0.0,
+    )
+    fast = _controller(
+        arms=[3],
+        probe_k=3,
+        initial_probe=False,
+        window_steps=1,
+        decay=0.94,
+        change_detect_threshold=0.15,
+        change_decay=0.2,
+    )
+    _feed_window(slow, HIGH_P, 3)
+    _feed_window(fast, HIGH_P, 3)
+    _feed_window(slow, LOW_P, 3)
+    _feed_window(fast, LOW_P, 3)
+    assert fast.tracker.p[0] == pytest.approx(0.2 * HIGH_P[0] + 0.8 * LOW_P[0], abs=3e-3)
+    assert slow.tracker.p[0] == pytest.approx(0.94 * HIGH_P[0] + 0.06 * LOW_P[0], abs=3e-3)
+    assert fast.tracker.p[0] < slow.tracker.p[0]
+
+
+def test_gain_mode_stale_deep_estimates_do_not_block_recovery():
+    ctrl = _controller(
+        probe_mode="gain",
+        probe_period=4,
+        probe_min_gain=0.02,
+        initial_probe=True,
+        window_steps=1,
+    )
+    # Observe high regime at K=7, then low regime until it switches to K=3.
+    for _ in range(6):
+        _feed_window(ctrl, HIGH_P, 7)
+    for _ in range(10):
+        _feed_window(ctrl, LOW_P, 7)
+        if ctrl.current_k == 3:
+            break
+    assert ctrl.current_k == 3
+    # Deep low estimates from the old K=7 regime are stale now. After high
+    # returns at K=3, shallow acceptance must trigger a gain probe and recover.
+    saw_probe = False
+    for _ in range(8):
+        _feed_window(ctrl, HIGH_P, 3)
+        if ctrl.last_reason == "periodic_probe":
+            saw_probe = True
+            break
+    assert saw_probe
+    assert ctrl.current_k == 7
+
+
+def test_gain_mode_does_not_switch_up_on_extrapolation_alone():
+    ctrl = _controller(
+        probe_mode="gain",
+        probe_period=0,
+        initial_probe=False,
+        window_steps=1,
+    )
+    _feed_window(ctrl, HIGH_P, 3)
+    assert ctrl.current_k == 3
+    assert ctrl.last_reason == "exploit_keep"

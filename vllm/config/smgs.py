@@ -41,11 +41,27 @@ class SMGSConfig:
     """Depth used for probe windows. Defaults to the largest arm allowed by the
     latency budget."""
 
+    probe_mode: Literal["periodic", "gain"] = "periodic"
+    """Exploration trigger. ``periodic`` probes every ``probe_period`` windows.
+    ``gain`` only spends a probe window when extrapolating the observed
+    acceptance prefix predicts a deeper arm with at least ``probe_min_gain``
+    relative gain, avoiding probes in persistently low-acceptance regimes."""
+
+    probe_min_gain: float = Field(default=0.02, ge=0.0)
+    """Minimum predicted relative speed gain required for a gain-mode probe."""
+
     initial_probe: bool = True
     """If true, start with one probe window at ``probe_k``."""
 
     decay: float = Field(default=0.94, gt=0.0, le=1.0)
     """EWMA retention factor for per-position survival estimates per window."""
+
+    change_detect_threshold: float = Field(default=0.15, ge=0.0, lt=1.0)
+    """Maximum per-position difference between a fresh window and the EWMA that
+    triggers faster forgetting. Set to 0 to disable change detection."""
+
+    change_decay: float = Field(default=0.25, gt=0.0, le=1.0)
+    """Retention factor used on detected change windows (capped at decay)."""
 
     prior: float = Field(default=0.5, gt=0.0, lt=1.0)
     """Prior survival probability used before a position is observed."""

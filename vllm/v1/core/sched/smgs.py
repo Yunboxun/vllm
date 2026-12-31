@@ -50,27 +50,54 @@ class _AcceptanceTracker:
                 break
         return n
 
-    def update(self, drafted: Sequence[int], accepted: Sequence[int], window: int) -> None:
+    def update(
+        self,
+        drafted: Sequence[int],
+        accepted: Sequence[int],
+        window: int,
+        change_threshold: float = 0.0,
+        change_decay: float | None = None,
+    ) -> None:
+        observations: list[tuple[int, float]] = []
+        max_diff = 0.0
         for i in range(self.max_k):
             d = drafted[i]
             if d <= 0:
                 continue
             obs = max(0.0, min(1.0, accepted[i] / d))
+            observations.append((i, obs))
+            if self.weight[i] > 1e-12:
+                max_diff = max(max_diff, abs(obs - self.p[i]))
+        decay = self.decay
+        if (
+            change_threshold > 0.0
+            and change_decay is not None
+            and max_diff >= change_threshold
+        ):
+            decay = min(decay, change_decay)
+        for i, obs in observations:
             if self.weight[i] <= 1e-12:
                 self.p[i] = obs
             else:
-                self.p[i] = self.decay * self.p[i] + (1.0 - self.decay) * obs
-            self.weight[i] = self.decay * self.weight[i] + 1.0
+                self.p[i] = decay * self.p[i] + (1.0 - decay) * obs
+            self.weight[i] = decay * self.weight[i] + 1.0
             self.last_seen_step[i] = window
             if i > 0 and self.p[i] > self.p[i - 1]:
                 # Prefix acceptance implies non-increasing survival.
                 self.p[i] = self.p[i - 1]
 
-    def predict_survival(self, extrapolate: bool = True) -> list[float]:
+    def predict_survival(
+        self, extrapolate: bool = True, observed_limit: int | None = None
+    ) -> list[float]:
         p = list(self.p)
         if not extrapolate:
             return p
         obs = self.observed_prefix()
+        if observed_limit is not None:
+            # Positions at or beyond the current arm were not observed in this
+            # regime; extrapolate from the recent prefix instead of trusting
+            # stale deep estimates from a previous regime.
+            obs = min(obs, max(0, observed_limit))
         if obs == 0:
             return p
         if obs >= 2 and p[obs - 2] > 1e-9:
@@ -97,8 +124,12 @@ class SMGSController:
     window_steps: int = 32
     probe_period: int = 4
     probe_k: int | None = None
+    probe_mode: str = "periodic"
+    probe_min_gain: float = 0.02
     initial_probe: bool = True
     decay: float = 0.94
+    change_detect_threshold: float = 0.15
+    change_decay: float = 0.25
     prior: float = 0.5
     hysteresis: float = 0.03
     min_dwell_windows: int = 1
@@ -206,7 +237,10 @@ class SMGSController:
         return self.tracker.expected_length(p, k)
 
     def predicted_speed(self, k: int, extrapolate: bool = True) -> float:
-        p = self.tracker.predict_survival(extrapolate=extrapolate)
+        p = self.tracker.predict_survival(
+            extrapolate=extrapolate,
+            observed_limit=self.current_k if extrapolate else None,
+        )
         return self.tracker.expected_length(p, k) / self.cost(k)
 
     # ------------------------------------------------------------------
@@ -268,7 +302,11 @@ class SMGSController:
 
     def _finish_window(self) -> None:
         self.tracker.update(
-            self._win_drafted, self._win_accepted, self.windows_done
+            self._win_drafted,
+            self._win_accepted,
+            self.windows_done,
+            self.change_detect_threshold,
+            self.change_decay,
         )
         self.windows_done += 1
         self._win_drafted = [0] * self.max_k
@@ -286,19 +324,45 @@ class SMGSController:
             self.probe_period > 0
             and self._non_probe_windows >= self.probe_period
         ):
-            self.current_k = self.probe_k or self._allowed_arms[-1]
-            self._probe_in_progress = True
-            self.last_reason = "periodic_probe"
-            self.decision_log.append(
-                (self.windows_done, self.current_k, self.last_reason, self.probes_done)
-            )
-            return
+            should_probe = True
+            if self.probe_mode == "gain":
+                current = (
+                    self.current_k
+                    if self.current_k in self._allowed_arms
+                    else self._allowed_arms[0]
+                )
+                extrapolated_best = max(
+                    self._allowed_arms, key=lambda k: self.predicted_speed(k)
+                )
+                should_probe = (
+                    extrapolated_best > current
+                    and self.predicted_speed(extrapolated_best)
+                    >= self.predicted_speed(current) * (1.0 + self.probe_min_gain)
+                )
+            if should_probe:
+                self.current_k = self.probe_k or self._allowed_arms[-1]
+                self._probe_in_progress = True
+                self.last_reason = "periodic_probe"
+                self.decision_log.append(
+                    (
+                        self.windows_done,
+                        self.current_k,
+                        self.last_reason,
+                        self.probes_done,
+                    )
+                )
+                return
+            self._non_probe_windows = 0
 
         best = max(
             self._allowed_arms,
             key=lambda k: self.predicted_speed(k),
         )
         current = self.current_k if self.current_k in self._allowed_arms else best
+        if self.probe_mode == "gain" and best > current:
+            # Deeper arms are unobserved under the current regime; let the
+            # gain-gated probe verify them instead of switching on extrapolation.
+            best = current
         cur_score = self.predicted_speed(current)
         best_score = self.predicted_speed(best)
         if (
@@ -349,8 +413,12 @@ class SMGSController:
             window_steps=cfg.window_steps,
             probe_period=cfg.probe_period,
             probe_k=cfg.probe_k,
+            probe_mode=getattr(cfg, "probe_mode", "periodic"),
+            probe_min_gain=getattr(cfg, "probe_min_gain", 0.02),
             initial_probe=cfg.initial_probe,
             decay=cfg.decay,
+            change_detect_threshold=getattr(cfg, "change_detect_threshold", 0.15),
+            change_decay=getattr(cfg, "change_decay", 0.25),
             prior=cfg.prior,
             hysteresis=cfg.hysteresis,
             min_dwell_windows=cfg.min_dwell_windows,
