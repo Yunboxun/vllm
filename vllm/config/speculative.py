@@ -2307,10 +2307,17 @@ class SpeculativeConfig:
             raise ValueError(
                 f"smgs.probe_k={self.smgs.probe_k} must be one of {arms}"
             )
-        if self.smgs.cost_table is not None:
+        if self.smgs.cost_table is not None and self.smgs.load_cost_tables is None:
             missing = [k for k in arms if k not in self.smgs.cost_table]
             if missing:
                 raise ValueError(f"smgs.cost_table is missing arms {missing}")
+        if self.smgs.load_cost_tables is not None:
+            for table in self.smgs.load_cost_tables:
+                missing = [k for k in arms if k not in table]
+                if missing:
+                    raise ValueError(
+                        f"smgs.load_cost_tables entry is missing arms {missing}"
+                    )
         if (
             self.smgs.latency_ref_k is not None
             and self.smgs.latency_ref_k not in arms

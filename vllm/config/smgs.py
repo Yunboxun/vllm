@@ -77,6 +77,14 @@ class SMGSConfig:
     the dimensionless relative cost ``1 + cost_slope * K``. Cost tables can be
     calibrated offline per model/hardware, or extended online in the future."""
 
+    load_buckets: list[int] | None = None
+    """Upper bounds (inclusive) of per-engine running requests for load-aware
+    cost tables. Must have the same length as ``load_cost_tables``."""
+
+    load_cost_tables: list[dict[int, float]] | None = None
+    """Optional per-load T(K) tables. The first bucket whose upper bound is >=
+    the observed per-engine running load selects the table."""
+
     cost_slope: float = Field(default=0.1, gt=0.0)
     """Per-depth relative cost slope used when ``cost_table`` is unset."""
 
@@ -114,3 +122,26 @@ class SMGSConfig:
                     )
         if self.latency_ref_k is not None and self.latency_ref_k <= 0:
             raise ValueError("smgs.latency_ref_k must be positive")
+        if (self.load_buckets is None) != (self.load_cost_tables is None):
+            raise ValueError(
+                "smgs.load_buckets and smgs.load_cost_tables must be set together"
+            )
+        if self.load_buckets is not None and self.load_cost_tables is not None:
+            if len(self.load_buckets) != len(self.load_cost_tables):
+                raise ValueError(
+                    "smgs.load_buckets and smgs.load_cost_tables must have the "
+                    "same length"
+                )
+            if not self.load_buckets or any(b <= 0 for b in self.load_buckets):
+                raise ValueError("smgs.load_buckets must be positive")
+            if any(
+                b2 <= b1
+                for b1, b2 in zip(self.load_buckets, self.load_buckets[1:])
+            ):
+                raise ValueError("smgs.load_buckets must be strictly increasing")
+            for table in self.load_cost_tables:
+                for k, value in table.items():
+                    if k <= 0 or value <= 0:
+                        raise ValueError(
+                            "smgs.load_cost_tables keys and values must be positive"
+                        )

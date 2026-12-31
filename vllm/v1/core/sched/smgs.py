@@ -134,6 +134,8 @@ class SMGSController:
     hysteresis: float = 0.03
     min_dwell_windows: int = 1
     cost_table: dict[int, float] | None = None
+    load_buckets: list[int] | None = None
+    load_cost_tables: list[dict[int, float]] | None = None
     cost_slope: float = 0.1
     max_latency_ratio: float | None = None
     latency_ref_k: int | None = None
@@ -142,6 +144,7 @@ class SMGSController:
     probes_done: int = 0
     windows_done: int = 0
     last_reason: str = "initial"
+    current_load: int = 1
     decision_log: list[tuple[int, int, str, int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -156,7 +159,28 @@ class SMGSController:
             )
         if self.probe_k is not None and self.probe_k > self.max_k:
             raise ValueError("probe_k exceeds max_k")
-        if self.cost_table is not None:
+        if (self.load_buckets is None) != (self.load_cost_tables is None):
+            raise ValueError(
+                "load_buckets and load_cost_tables must be set together"
+            )
+        if self.load_buckets is not None and self.load_cost_tables is not None:
+            if len(self.load_buckets) != len(self.load_cost_tables):
+                raise ValueError(
+                    "load_buckets and load_cost_tables must have the same length"
+                )
+            if not self.load_buckets or any(b <= 0 for b in self.load_buckets):
+                raise ValueError("load_buckets must be positive")
+            if any(
+                b2 <= b1 for b1, b2 in zip(self.load_buckets, self.load_buckets[1:])
+            ):
+                raise ValueError("load_buckets must be strictly increasing")
+            for table in self.load_cost_tables:
+                missing = [k for k in self.arms if k not in table]
+                if missing:
+                    raise ValueError(
+                        f"load_cost_tables entry is missing arms {missing}"
+                    )
+        if self.cost_table is not None and self.load_cost_tables is None:
             missing = [k for k in self.arms if k not in self.cost_table]
             if missing:
                 raise ValueError(f"cost_table is missing arms {missing}")
@@ -209,7 +233,15 @@ class SMGSController:
                 (self.windows_done, self.current_k, self.last_reason, self.probes_done)
             )
 
-    def cost(self, k: int) -> float:
+    def cost(self, k: int, load: int | None = None) -> float:
+        if self.load_cost_tables is not None and self.load_buckets is not None:
+            active_load = self.current_load if load is None else load
+            idx = len(self.load_buckets) - 1
+            for i, upper in enumerate(self.load_buckets):
+                if active_load <= upper:
+                    idx = i
+                    break
+            return self.load_cost_tables[idx][k]
         if self.cost_table is not None:
             return self.cost_table[k]
         return 1.0 + self.cost_slope * k
@@ -220,8 +252,25 @@ class SMGSController:
         ref_k = self.latency_ref_k if self.latency_ref_k is not None else self.arms[0]
         if ref_k not in self.arms:
             raise ValueError(f"latency_ref_k={ref_k} must be one of arms {self.arms}")
-        budget = self.max_latency_ratio * self.cost(ref_k)
-        return [k for k in self.arms if self.cost(k) <= budget + 1e-9]
+        budgets = [self.max_latency_ratio * self.cost(ref_k)]
+        if self.load_cost_tables is not None and self.load_buckets is not None:
+            budgets = [
+                self.max_latency_ratio * table[ref_k]
+                for table in self.load_cost_tables
+            ]
+        allowed = []
+        for k in self.arms:
+            ok = True
+            if self.load_cost_tables is not None and self.load_buckets is not None:
+                ok = all(
+                    table[k] <= budget + 1e-9
+                    for table, budget in zip(self.load_cost_tables, budgets)
+                )
+            else:
+                ok = self.cost(k) <= budgets[0] + 1e-9
+            if ok:
+                allowed.append(k)
+        return allowed
 
     def reset(self) -> None:
         """Reset controller state (used by tests and elastic reconfiguration)."""
@@ -301,6 +350,8 @@ class SMGSController:
         self._finish_window()
 
     def _finish_window(self) -> None:
+        if self._win_max_running > 0:
+            self.current_load = self._win_max_running
         self.tracker.update(
             self._win_drafted,
             self._win_accepted,
@@ -424,6 +475,13 @@ class SMGSController:
             min_dwell_windows=cfg.min_dwell_windows,
             cost_table={int(k): float(v) for k, v in cfg.cost_table.items()}
             if cfg.cost_table is not None
+            else None,
+            load_buckets=getattr(cfg, "load_buckets", None),
+            load_cost_tables=[
+                {int(arm): float(cost) for arm, cost in table.items()}
+                for table in getattr(cfg, "load_cost_tables", None)
+            ]
+            if getattr(cfg, "load_cost_tables", None) is not None
             else None,
             cost_slope=cfg.cost_slope,
             max_latency_ratio=cfg.max_latency_ratio,

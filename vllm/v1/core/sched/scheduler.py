@@ -3650,10 +3650,11 @@ class Scheduler(SchedulerInterface):
             )
             if self.smgs.windows_done > prev_windows:
                 logger.info(
-                    "SMGS K=%d (%s) windows=%d probes=%d "
+                    "SMGS K=%d (%s) load=%d windows=%d probes=%d "
                     "pos_weight=%s",
                     self.smgs.current_k,
                     self.smgs.last_reason,
+                    self.smgs.current_load,
                     self.smgs.windows_done,
                     self.smgs.probes_done,
                     [round(w, 2) for w in self.smgs.tracker.weight],

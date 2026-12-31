@@ -305,3 +305,58 @@ def test_gain_mode_does_not_switch_up_on_extrapolation_alone():
     _feed_window(ctrl, HIGH_P, 3)
     assert ctrl.current_k == 3
     assert ctrl.last_reason == "exploit_keep"
+
+
+MIXED_P = [(h + l) / 2 for h, l in zip(HIGH_P, LOW_P)]
+C1_COSTS = {3: 8.015, 5: 9.477, 7: 10.304}
+C16_COSTS = {3: 11.219, 5: 13.145, 7: 15.071}
+
+
+def _feed_window_at_load(ctrl, p, k, load):
+    for _ in range(ctrl.window_steps):
+        drafted = [0] * ctrl.max_k
+        accepted = [0] * ctrl.max_k
+        for i in range(k):
+            drafted[i] = 100
+            accepted[i] = round(100 * p[i])
+        ctrl.observe_dp_rows(
+            [[float(x) for x in drafted + accepted + [load]]]
+        )
+
+
+def test_load_aware_cost_picks_shallower_arm_at_higher_load():
+    low = _controller(
+        arms=[3, 5, 7],
+        initial_probe=True,
+        probe_period=0,
+        window_steps=1,
+        load_buckets=[1, 4],
+        load_cost_tables=[C1_COSTS, C16_COSTS],
+    )
+    high = _controller(
+        arms=[3, 5, 7],
+        initial_probe=True,
+        probe_period=0,
+        window_steps=1,
+        load_buckets=[1, 4],
+        load_cost_tables=[C1_COSTS, C16_COSTS],
+    )
+    _feed_window_at_load(low, MIXED_P, 7, load=1)
+    _feed_window_at_load(high, MIXED_P, 7, load=2)
+    assert low.current_load == 1 and low.current_k == 7
+    assert high.current_load == 2 and high.current_k == 5
+
+
+def test_load_cost_tables_validation():
+    with pytest.raises(ValueError):
+        _controller(load_buckets=[1, 4], load_cost_tables=[C1_COSTS])
+    with pytest.raises(ValueError):
+        _controller(
+            load_buckets=[4, 1],
+            load_cost_tables=[C1_COSTS, C16_COSTS],
+        )
+    with pytest.raises(ValueError):
+        _controller(
+            load_buckets=[1, 4],
+            load_cost_tables=[C1_COSTS, {3: 11.0, 5: 13.0}],
+        )

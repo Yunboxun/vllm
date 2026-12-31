@@ -34,10 +34,23 @@ vllm serve <checkpoint> \
 
 `cost_table` is the measured per-step latency in milliseconds for each arm on
 the target model/hardware; omit it to use the dimensionless relative cost
-`1 + cost_slope * K` (useful only when absolute times are unavailable). The
-controller also supports a tail-budget proxy with `max_latency_ratio` and
-`latency_ref_k`, which removes arms whose table cost exceeds
-`ratio * cost(ref_k)` (including the probe arm).
+`1 + cost_slope * K` (useful only when absolute times are unavailable). For
+load-dependent costs, pass `load_buckets` (inclusive upper bounds of per-engine
+running requests) together with `load_cost_tables` (one T(K) table per bucket):
+
+```json
+"load_buckets": [1, 4, 8],
+"load_cost_tables": [
+  {"3": 8.015, "5": 9.477, "7": 10.304},
+  {"3": 11.219, "5": 13.145, "7": 15.071},
+  {"3": 13.302, "5": 16.056, "7": 19.08}
+]
+```
+
+The controller selects the first bucket whose upper bound covers the observed
+per-engine load. The controller also supports a tail-budget proxy with
+`max_latency_ratio` and `latency_ref_k`, which removes arms whose table cost
+exceeds `ratio * cost(ref_k)` in any load bucket (including the probe arm).
 
 ## How it works
 
@@ -92,3 +105,16 @@ controller also supports a tail-budget proxy with `max_latency_ratio` and
   probe_period=16 did not beat probe_period=4 (recovery was slower); window/decay
   tuning plus exact p99/fairness constraints and online cost-table calibration
   remain future work.
+
+## Validation snapshot
+
+- Qwen4-35B-A3B MTP, 8x H20-3e DP=8, c389 overlay runtime.
+- Sequential high/sonnet/high (c=1, n=16): gain-gated controller reaches
+  575.6/310.7/574.3 per-user tok/s with 0 errors; static K3/K5/K7 baselines are
+  456.8/523.5/570.1 on high and 318.6/303.3/286.6 on sonnet.
+- Continuous mixed high+sonnet (3 seeds, c1 n32 / c16 n48): load-aware gain
+  controller obtains 402.7 / 232.9 per-user tok/s and 350.6 / 2661.4 aggregate
+  tok/s at c1/c16, vs static K5 407.8/234.8 and 362.3/2680.0. c16 load buckets
+  shift selection from K7 to K5 and improve aggregate throughput ~1.3% over the
+  c1-calibrated cost table, but tail (p99) and c1 mixed behavior are not yet
+  optimal. Online cost calibration and fairness/tail guards remain future work.
