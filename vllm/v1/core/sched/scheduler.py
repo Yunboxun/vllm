@@ -391,6 +391,7 @@ class Scheduler(SchedulerInterface):
                 vllm_num_speculative_tokens=self.num_spec_tokens,
             )
         self.smgs: SMGSController | None = None
+        self._smgs_last_decode_time: float | None = None
         if speculative_config is not None and speculative_config.uses_smgs():
             assert speculative_config.smgs is not None
             self.smgs = SMGSController.from_config(
@@ -2724,6 +2725,21 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if self.smgs is not None:
+            now = time.monotonic()
+            spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+            pure_decode = bool(scheduler_output.num_scheduled_tokens) and all(
+                len(spec_tokens.get(req_id, ())) > 0
+                for req_id in scheduler_output.num_scheduled_tokens
+            )
+            if pure_decode:
+                if self._smgs_last_decode_time is not None:
+                    step_ms = (now - self._smgs_last_decode_time) * 1000.0
+                    if 0.05 <= step_ms <= 500.0:
+                        self.smgs.record_step_timing(step_ms)
+                self._smgs_last_decode_time = now
+            else:
+                self._smgs_last_decode_time = None
         # A step with tokens can make schedule() produce work again.
         if (
             scheduler_output.total_num_scheduled_tokens
@@ -3650,11 +3666,12 @@ class Scheduler(SchedulerInterface):
             )
             if self.smgs.windows_done > prev_windows:
                 logger.info(
-                    "SMGS K=%d (%s) load=%d windows=%d probes=%d "
+                    "SMGS K=%d (%s) load=%d step_ms=%.2f windows=%d probes=%d "
                     "pos_weight=%s",
                     self.smgs.current_k,
                     self.smgs.last_reason,
                     self.smgs.current_load,
+                    self.smgs.last_step_ms,
                     self.smgs.windows_done,
                     self.smgs.probes_done,
                     [round(w, 2) for w in self.smgs.tracker.weight],

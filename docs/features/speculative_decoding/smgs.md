@@ -50,7 +50,12 @@ running requests) together with `load_cost_tables` (one T(K) table per bucket):
 The controller selects the first bucket whose upper bound covers the observed
 per-engine load. The controller also supports a tail-budget proxy with
 `max_latency_ratio` and `latency_ref_k`, which removes arms whose table cost
-exceeds `ratio * cost(ref_k)` in any load bucket (including the probe arm).
+exceeds `ratio * cost(ref_k)` in any load bucket (including the probe arm), and
+an optional `max_step_latency_ms` guard that filters over-budget arms and vetoes
+over-budget probes. An opt-in `online_cost` path can EWMA-calibrate the active
+(load bucket, arm) entry from scheduler decode-step wall times without a GPU
+sync; it is disabled by default because async completion-interval timing was
+too noisy in early experiments.
 
 ## How it works
 

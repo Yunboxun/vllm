@@ -88,6 +88,19 @@ class SMGSConfig:
     cost_slope: float = Field(default=0.1, gt=0.0)
     """Per-depth relative cost slope used when ``cost_table`` is unset."""
 
+    online_cost: bool = False
+    """Opt-in experimental calibration of the active (load bucket, arm) cost
+    entry from scheduler decode-step wall times (no GPU synchronization).
+    Disabled by default because completion-interval timing can be noisy under
+    async batching; prefer calibrated load tables unless validated."""
+
+    online_cost_lr: float = Field(default=0.2, gt=0.0, le=1.0)
+    """EWMA learning rate for online per-(load, arm) cost updates."""
+
+    max_step_latency_ms: float | None = Field(default=None, gt=0.0)
+    """Optional tail guard: exclude arms whose estimated step latency exceeds
+    this budget, and veto probes into over-budget arms."""
+
     max_latency_ratio: float | None = Field(default=None, gt=1.0)
     """Optional tail-budget proxy: only arms with ``T(K) <= ratio * T(K_ref)``
     are eligible. ``None`` disables the constraint."""

@@ -42,7 +42,7 @@ def _controller(**overrides):
     return SMGSController(**cfg)
 
 
-def _feed_window(ctrl, p, k, n=100, ranks=2):
+def _feed_window(ctrl, p, k, n=100, ranks=2, step_ms=0.0):
     """Feed one full window of fixed-K observations split across ranks."""
     for _ in range(ctrl.window_steps):
         rows = []
@@ -52,7 +52,7 @@ def _feed_window(ctrl, p, k, n=100, ranks=2):
             for i in range(k):
                 drafted[i] = n
                 accepted[i] = round(n * p[i])
-            rows.append([float(x) for x in drafted + accepted + [ranks]])
+            rows.append([float(x) for x in drafted + accepted + [ranks, step_ms]])
         ctrl.observe_dp_rows(rows)
 
 
@@ -62,21 +62,21 @@ def test_local_rows_aggregate_and_reset():
     ctrl.record_request_result(3, 2, running=5)
     ctrl.record_request_result(2, 0, running=7)
     row = ctrl.local_row()
-    assert ctrl.row_size == len(row) == 2 * 7 + 1
+    assert ctrl.row_size == len(row) == 2 * 7 + 2
     assert row[:7] == [2, 2, 1, 0, 0, 0, 0]
     assert row[7:14] == [1, 1, 0, 0, 0, 0, 0]
-    assert row[-1] == 7.0
+    assert row[-2] == 7.0 and row[-1] == 0.0
     # local_row consumes the accumulated step.
-    assert ctrl.local_row() == [0.0] * 15
+    assert ctrl.local_row() == [0.0] * 16
 
 
 def test_fixed_length_ewma_and_expected_length():
     ctrl = _controller(window_steps=1, decay=0.5)
     rows = [
         # rank 0: 100 drafts, accepted prefix lengths 95/80/60
-        [100, 100, 100] + [0] * 4 + [95, 80, 60] + [0] * 4 + [1],
+        [100, 100, 100] + [0] * 4 + [95, 80, 60] + [0] * 4 + [1, 0.0],
         # rank 1: same distribution; total counts should be 190/160/120 /200
-        [100, 100, 100] + [0] * 4 + [95, 80, 60] + [0] * 4 + [1],
+        [100, 100, 100] + [0] * 4 + [95, 80, 60] + [0] * 4 + [1, 0.0],
     ]
     ctrl.observe_dp_rows(rows)
     for i, value in enumerate([0.95, 0.80, 0.60]):
@@ -173,8 +173,8 @@ def test_dp_rows_produce_identical_decision_on_all_ranks():
     a = _controller(initial_probe=True, probe_k=7, decay=0.5, window_steps=1)
     b = _controller(initial_probe=True, probe_k=7, decay=0.5, window_steps=1)
     rows = [
-        [100] * 7 + [round(100 * p) for p in HIGH_P] + [4],
-        [20, 20, 20, 0, 0, 0, 0] + [16, 10, 4, 0, 0, 0, 0] + [2],
+        [100] * 7 + [round(100 * p) for p in HIGH_P] + [4, 10.0],
+        [20, 20, 20, 0, 0, 0, 0] + [16, 10, 4, 0, 0, 0, 0] + [2, 12.0],
     ]
     a.observe_dp_rows(rows)
     b.observe_dp_rows(rows)
@@ -312,7 +312,7 @@ C1_COSTS = {3: 8.015, 5: 9.477, 7: 10.304}
 C16_COSTS = {3: 11.219, 5: 13.145, 7: 15.071}
 
 
-def _feed_window_at_load(ctrl, p, k, load):
+def _feed_window_at_load(ctrl, p, k, load, step_ms=0.0):
     for _ in range(ctrl.window_steps):
         drafted = [0] * ctrl.max_k
         accepted = [0] * ctrl.max_k
@@ -320,7 +320,7 @@ def _feed_window_at_load(ctrl, p, k, load):
             drafted[i] = 100
             accepted[i] = round(100 * p[i])
         ctrl.observe_dp_rows(
-            [[float(x) for x in drafted + accepted + [load]]]
+            [[float(x) for x in drafted + accepted + [load, step_ms]]]
         )
 
 
@@ -360,3 +360,52 @@ def test_load_cost_tables_validation():
             load_buckets=[1, 4],
             load_cost_tables=[C1_COSTS, {3: 11.0, 5: 13.0}],
         )
+
+
+def test_online_cost_calibrates_active_arm_from_step_timing():
+    ctrl = _controller(
+        arms=[3, 5, 7],
+        initial_probe=True,
+        probe_period=0,
+        window_steps=1,
+        online_cost=True,
+        online_cost_lr=0.2,
+        load_buckets=[1, 4],
+        load_cost_tables=[C1_COSTS, C16_COSTS],
+    )
+    before = ctrl.cost(7, load=2)
+    _feed_window_at_load(ctrl, HIGH_P, 7, load=2, step_ms=20.0)
+    after = ctrl.cost(7, load=2)
+    assert before == 15.071
+    assert after == pytest.approx(0.8 * 15.071 + 0.2 * 20.0, abs=1e-3)
+    assert ctrl.last_step_ms == pytest.approx(20.0, abs=1e-3)
+
+
+def test_max_step_latency_guard_filters_and_vetoes_expensive_arm():
+    ctrl = _controller(
+        arms=[3, 5, 7],
+        initial_probe=False,
+        probe_period=1,
+        probe_mode="gain",
+        window_steps=1,
+        max_step_latency_ms=9.0,
+    )
+    _feed_window(ctrl, HIGH_P, 3)
+    # Only K=3 has cost <=9ms under the c1 cost table; probing K7 is vetoed.
+    assert ctrl.current_k == 3
+    assert ctrl.probes_done == 0
+    assert ctrl.last_reason == "exploit_keep"
+
+
+def test_step_timing_uses_max_across_ranks_and_local_reset():
+    ctrl = _controller(window_steps=1, initial_probe=True, probe_period=0)
+    drafted = [100] * 7
+    accepted = [round(100 * p) for p in HIGH_P]
+    rows = [
+        [float(x) for x in drafted + accepted + [1, 8.0]],
+        [float(x) for x in drafted + accepted + [2, 11.5]],
+    ]
+    before = ctrl.cost(7, load=2)
+    ctrl.observe_dp_rows(rows)
+    assert ctrl.last_step_ms == pytest.approx(11.5, abs=1e-6)
+    assert ctrl.cost(7, load=2) == pytest.approx(0.8 * before + 0.2 * 11.5, abs=1e-3)

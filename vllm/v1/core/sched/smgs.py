@@ -137,6 +137,9 @@ class SMGSController:
     load_buckets: list[int] | None = None
     load_cost_tables: list[dict[int, float]] | None = None
     cost_slope: float = 0.1
+    online_cost: bool = False
+    online_cost_lr: float = 0.2
+    max_step_latency_ms: float | None = None
     max_latency_ratio: float | None = None
     latency_ref_k: int | None = None
     tracker: _AcceptanceTracker = field(init=False)
@@ -145,6 +148,7 @@ class SMGSController:
     windows_done: int = 0
     last_reason: str = "initial"
     current_load: int = 1
+    last_step_ms: float = 0.0
     decision_log: list[tuple[int, int, str, int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -188,6 +192,16 @@ class SMGSController:
             raise ValueError(
                 f"latency_ref_k={self.latency_ref_k} must be one of arms {self.arms}"
             )
+        if self.max_step_latency_ms is not None and self.max_step_latency_ms <= 0:
+            raise ValueError("max_step_latency_ms must be positive")
+        self._cost_table_online = (
+            dict(self.cost_table) if self.cost_table is not None else None
+        )
+        self._load_tables_online = (
+            [dict(table) for table in self.load_cost_tables]
+            if self.load_cost_tables is not None
+            else None
+        )
         self.tracker = _AcceptanceTracker.create(
             self.max_k, self.decay, self.prior
         )
@@ -205,9 +219,12 @@ class SMGSController:
         self._local_drafted = [0] * self.max_k
         self._local_accepted = [0] * self.max_k
         self._local_max_running = 0
+        self._local_step_ms = 0.0
         self._win_drafted = [0] * self.max_k
         self._win_accepted = [0] * self.max_k
         self._win_max_running = 0
+        self._win_step_ms_sum = 0.0
+        self._win_step_ms_count = 0
         self._win_observed_steps = 0
         self._probe_in_progress = False
         self._non_probe_windows = 0
@@ -241,8 +258,16 @@ class SMGSController:
                 if active_load <= upper:
                     idx = i
                     break
-            return self.load_cost_tables[idx][k]
+            tables = (
+                self._load_tables_online
+                if self.online_cost and self._load_tables_online is not None
+                else self.load_cost_tables
+            )
+            assert tables is not None
+            return tables[idx][k]
         if self.cost_table is not None:
+            if self.online_cost and self._cost_table_online is not None:
+                return self._cost_table_online[k]
             return self.cost_table[k]
         return 1.0 + self.cost_slope * k
 
@@ -280,7 +305,7 @@ class SMGSController:
 
     @property
     def row_size(self) -> int:
-        return 2 * self.max_k + 1
+        return 2 * self.max_k + 2
 
     def expected_length(self, p: Sequence[float], k: int) -> float:
         return self.tracker.expected_length(p, k)
@@ -308,16 +333,22 @@ class SMGSController:
         if running > self._local_max_running:
             self._local_max_running = running
 
+    def record_step_timing(self, step_ms: float) -> None:
+        """Record this rank's observed decode-step wall time (no GPU sync)."""
+        if step_ms > self._local_step_ms:
+            self._local_step_ms = step_ms
+
     def local_row(self) -> list[float]:
         """Return and reset this rank's per-step row for DP state all-gather."""
         row = (
             [float(x) for x in self._local_drafted]
             + [float(x) for x in self._local_accepted]
-            + [float(self._local_max_running)]
+            + [float(self._local_max_running), float(self._local_step_ms)]
         )
         self._local_drafted = [0] * self.max_k
         self._local_accepted = [0] * self.max_k
         self._local_max_running = 0
+        self._local_step_ms = 0.0
         return row
 
     # ------------------------------------------------------------------
@@ -329,6 +360,7 @@ class SMGSController:
         drafted = [0] * self.max_k
         accepted = [0] * self.max_k
         max_running = 0
+        step_ms = 0.0
         for row in rows:
             if len(row) != self.row_size:
                 raise ValueError(
@@ -337,21 +369,59 @@ class SMGSController:
             for i in range(self.max_k):
                 drafted[i] += int(round(row[i]))
                 accepted[i] += int(round(row[self.max_k + i]))
-            max_running = max(max_running, int(round(row[-1])))
+            max_running = max(max_running, int(round(row[-2])))
+            step_ms = max(step_ms, float(row[-1]))
         if not any(drafted):
             return
         for i in range(self.max_k):
             self._win_drafted[i] += drafted[i]
             self._win_accepted[i] += accepted[i]
         self._win_max_running = max(self._win_max_running, max_running)
+        if step_ms > 0.0:
+            self._win_step_ms_sum += step_ms
+            self._win_step_ms_count += 1
         self._win_observed_steps += 1
         if self._win_observed_steps < self.window_steps:
             return
         self._finish_window()
 
+    def _eligible_arms(self) -> list[int]:
+        if self.max_step_latency_ms is None:
+            return list(self._allowed_arms)
+        eligible = [
+            k
+            for k in self._allowed_arms
+            if self.cost(k) <= self.max_step_latency_ms + 1e-9
+        ]
+        return eligible or [self._allowed_arms[0]]
+
+    def _observe_window_latency(self) -> None:
+        if self._win_step_ms_count <= 0:
+            return
+        avg_ms = self._win_step_ms_sum / self._win_step_ms_count
+        self.last_step_ms = avg_ms
+        if not self.online_cost:
+            return
+        lr = self.online_cost_lr
+        if self._load_tables_online is not None and self.load_buckets is not None:
+            idx = len(self.load_buckets) - 1
+            for i, upper in enumerate(self.load_buckets):
+                if self.current_load <= upper:
+                    idx = i
+                    break
+            table = self._load_tables_online[idx]
+            if self.current_k in table:
+                table[self.current_k] = lr * avg_ms + (1.0 - lr) * table[
+                    self.current_k
+                ]
+        elif self._cost_table_online is not None and self.current_k in self._cost_table_online:
+            table = self._cost_table_online
+            table[self.current_k] = lr * avg_ms + (1.0 - lr) * table[self.current_k]
+
     def _finish_window(self) -> None:
         if self._win_max_running > 0:
             self.current_load = self._win_max_running
+        self._observe_window_latency()
         self.tracker.update(
             self._win_drafted,
             self._win_accepted,
@@ -363,6 +433,8 @@ class SMGSController:
         self._win_drafted = [0] * self.max_k
         self._win_accepted = [0] * self.max_k
         self._win_max_running = 0
+        self._win_step_ms_sum = 0.0
+        self._win_step_ms_count = 0
         self._win_observed_steps = 0
         if self._probe_in_progress:
             self._probe_in_progress = False
@@ -377,16 +449,15 @@ class SMGSController:
         ):
             should_probe = True
             if self.probe_mode == "gain":
+                eligible = self._eligible_arms()
                 current = (
-                    self.current_k
-                    if self.current_k in self._allowed_arms
-                    else self._allowed_arms[0]
+                    self.current_k if self.current_k in eligible else eligible[0]
                 )
-                extrapolated_best = max(
-                    self._allowed_arms, key=lambda k: self.predicted_speed(k)
-                )
+                extrapolated_best = max(eligible, key=lambda k: self.predicted_speed(k))
+                probe_k = self.probe_k or self._allowed_arms[-1]
                 should_probe = (
-                    extrapolated_best > current
+                    probe_k in eligible
+                    and extrapolated_best > current
                     and self.predicted_speed(extrapolated_best)
                     >= self.predicted_speed(current) * (1.0 + self.probe_min_gain)
                 )
@@ -405,11 +476,12 @@ class SMGSController:
                 return
             self._non_probe_windows = 0
 
+        eligible = self._eligible_arms()
         best = max(
-            self._allowed_arms,
+            eligible,
             key=lambda k: self.predicted_speed(k),
         )
-        current = self.current_k if self.current_k in self._allowed_arms else best
+        current = self.current_k if self.current_k in eligible else best
         if self.probe_mode == "gain" and best > current:
             # Deeper arms are unobserved under the current regime; let the
             # gain-gated probe verify them instead of switching on extrapolation.
@@ -442,6 +514,8 @@ class SMGSController:
         self._win_drafted = [0] * self.max_k
         self._win_accepted = [0] * self.max_k
         self._win_max_running = 0
+        self._win_step_ms_sum = 0.0
+        self._win_step_ms_count = 0
         self._win_observed_steps = 0
         self._probe_in_progress = False
 
@@ -484,6 +558,9 @@ class SMGSController:
             if getattr(cfg, "load_cost_tables", None) is not None
             else None,
             cost_slope=cfg.cost_slope,
+            online_cost=getattr(cfg, "online_cost", False),
+            online_cost_lr=getattr(cfg, "online_cost_lr", 0.2),
+            max_step_latency_ms=getattr(cfg, "max_step_latency_ms", None),
             max_latency_ratio=cfg.max_latency_ratio,
             latency_ref_k=cfg.latency_ref_k,
         )
